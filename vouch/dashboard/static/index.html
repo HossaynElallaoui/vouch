@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vouch Dashboard</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="chooser-open">
+<div id="chooser" class="chooser" aria-label="Program chooser">
+  <div class="chooser-inner">
+    <div class="chooser-head">
+      <div class="brand">
+        <div class="brand-mark">V</div>
+        <div>
+          <div class="brand-name">VOUCH</div>
+          <div class="brand-sub">SELECT A PROGRAM</div>
+        </div>
+      </div>
+      <div class="chooser-head-right">
+        <button class="link-btn" id="btn-chooser-resume" type="button" hidden>resume last opened</button>
+        <button class="btn btn-ghost btn-sm" id="btn-chooser-path" type="button">+ Add path</button>
+        <button class="btn btn-ghost btn-sm" id="btn-chooser-refresh" type="button">⟳ Refresh</button>
+        <button class="btn btn-primary btn-sm" id="btn-chooser-new" type="button">+ New program</button>
+      </div>
+    </div>
+    <p class="chooser-intro">Pick a bug bounty program to enter Control, Reports and Workspace. New programs are created in <code id="chooser-root">…</code> — every file of the program (scope, notes, findings, evidence, reports, vouch ledger) stays in that folder.</p>
+    <div id="chooser-mcp" class="mcp-strip chooser-mcp"></div>
+    <div id="chooser-grid" class="chooser-grid"></div>
+    <div class="chooser-foot">
+      <span class="hint" id="chooser-foot-hint"></span>
+      <button class="btn btn-ghost btn-sm" id="btn-chooser-close" type="button" hidden>← Back to dashboard</button>
+    </div>
+  </div>
+</div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">V</div>
+    <div>
+      <div class="brand-name">VOUCH</div>
+      <div class="brand-sub">SECURITY CONTROL</div>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span id="health-pill" class="pill pill-muted">connecting…</span>
+    <button class="btn btn-ghost btn-sm" id="btn-chooser" title="Switch or create a bug bounty program">⇄ Programs</button>
+    <div class="ws-picker">
+      <label for="workspace-select">PROGRAM</label>
+      <select id="workspace-select"></select>
+    </div>
+    <button class="btn btn-ghost btn-sm" id="btn-new-workspace" title="Create a new program">+ New</button>
+    <button class="btn btn-ghost btn-sm" id="btn-add-workspace" title="Add a program by path">+ Path</button>
+    <button class="btn btn-icon" id="btn-settings" title="Settings — models to show, sub-agent defaults and run budget" aria-label="Settings">⚙</button>
+    <button class="btn btn-icon" id="btn-refresh" title="Refresh all data">⟳</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab-btn active" data-tab="control"><span class="tab-num">01</span> Control &amp; Live</button>
+  <button class="tab-btn" data-tab="reports"><span class="tab-num">02</span> Reports &amp; Evidence <span class="tab-badge" id="badge-reports">0</span></button>
+  <button class="tab-btn" data-tab="workspace"><span class="tab-num">03</span> Workspace &amp; Tools</button>
+</nav>
+
+<div id="no-workspace" class="banner" hidden>
+  <strong>No program selected.</strong> Pick one from the chooser, or create a new one to start.
+  <button class="btn btn-primary btn-sm" id="btn-onboard-choose">⇄ Choose program</button>
+  <button class="btn btn-ghost btn-sm" id="btn-onboard-new">+ New program</button>
+  <button class="btn btn-ghost btn-sm" id="btn-onboard-path">Add path</button>
+</div>
+
+<main>
+  <!-- ============================== CONTROL ============================== -->
+  <section id="tab-control" class="tab-panel active">
+    <div class="control-layout">
+      <aside class="run-side">
+        <div class="card">
+          <div class="card-head"><h3>Run configuration</h3><span class="hint" id="cfg-hint">opencode run</span></div>
+          <div class="seg" id="mode-seg">
+            <button class="seg-btn active" data-mode="opencode">Agent</button>
+            <button class="seg-btn" data-mode="demo">Demo</button>
+          </div>
+          <div class="mcp-strip" id="mcp-strip"><span class="hint">MCP: loading…</span></div>
+          <label class="field"><span>Agent</span><select id="run-agent"></select></label>
+          <label class="field"><span>Main model</span><select id="run-model"></select></label>
+          <label class="field"><span>Sub-agent model</span><select id="run-worker-model" title="Child sessions spawned by the lead switch to this model"></select></label>
+          <div class="hint model-pref-hint" id="model-pref-hint"></div>
+          <div class="field"><span>Prompt mode</span>
+            <div class="seg small" id="prompt-mode-seg">
+              <button class="seg-btn active" type="button" data-prompt-mode="digest" title="Bounded ledger digest + run rules + optional focus (token-saving default)">Digest (bounded)</button>
+              <button class="seg-btn" type="button" data-prompt-mode="full" title="Send your prompt verbatim">Full brief</button>
+            </div>
+          </div>
+          <label class="field"><span id="run-prompt-label">Operator focus (optional in digest mode)</span><textarea id="run-prompt" rows="6" placeholder="Optional focus, e.g. Test the orders API for IDOR. Leave blank to continue from the digest."></textarea></label>
+          <label class="field"><span>Session title</span><input id="run-title" type="text" placeholder="auto"></label>
+          <div class="checks">
+            <label><input type="checkbox" id="run-auto" checked> auto-approve tools</label>
+            <label><input type="checkbox" id="run-continue"> continue last session</label>
+          </div>
+          <div class="budget-config-row">
+            <label class="field"><span>Budget tokens</span><input id="run-budget-tokens" type="number" min="0" step="1000" value="300000" title="Token cap for this run; 0 disables the token cap"></label>
+            <label class="field"><span>Turns</span><input id="run-budget-turns" type="number" min="0" value="40" title="Turn cap for this run; 0 disables the turn cap"></label>
+            <label class="field"><span>Reserve %</span><input id="run-reserve-pct" type="number" min="0" max="90" value="15" title="Reserve held back for wrap-up steering"></label>
+          </div>
+          <div class="hint budget-pref-hint" id="budget-pref-hint"></div>
+          <div class="run-actions">
+            <button class="btn btn-primary" id="btn-start">▶ Start run</button>
+            <button class="btn btn-danger" id="btn-stop" disabled>■ Stop</button>
+          </div>
+          <p class="fine" id="run-hint">Runs the real OpenCode CLI inside the selected workspace with a bounded digest prompt and token/turn budget. Provider/quota errors stream into the console.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>Recent runs</h3><button class="link-btn" id="btn-live-view">back to live</button></div>
+          <div id="run-history" class="run-history"><div class="empty-mini">No runs yet.</div></div>
+        </div>
+      </aside>
+
+      <div class="run-main">
+        <div class="card run-head-card">
+          <div class="run-head-top">
+            <div class="run-head-info">
+              <div class="eyebrow">ACTIVE SESSION</div>
+              <div class="run-title-row">
+                <h2 id="run-title-display">No active run</h2>
+                <span id="run-mode-badge" class="pill pill-muted">IDLE</span>
+              </div>
+              <div class="run-meta" id="run-meta">Pick Agent or Demo and press start. Demo walks through a simulated run without calling a model.</div>
+            </div>
+            <div class="run-stats">
+              <div class="stat"><span id="run-elapsed">00:00</span><label>elapsed</label></div>
+              <div class="stat"><span id="run-events">0</span><label>events</label></div>
+              <div class="stat"><span id="run-steps">0</span><label>path steps</label></div>
+              <div class="stat"><span id="run-workers">0</span><label>workers</label></div>
+            </div>
+          </div>
+          <div class="phases" id="phase-stepper"></div>
+          <div class="fuel-card" id="fuel-card">
+            <div class="fuel-top">
+              <div class="fuel-label"><span class="eyebrow" style="margin:0">FUEL GAUGE</span><span class="pill pill-muted" id="fuel-state">idle</span><span class="pill pill-muted" id="fuel-mode">digest</span></div>
+              <div class="fuel-readout" id="fuel-readout">—</div>
+            </div>
+            <div class="fuel-bar token-bar" title="Tokens used against the run cap; marker shows the wrap-up reserve"><div id="fuel-fill" class="fuel-fill" style="width:0%"></div><div id="fuel-marker" class="fuel-marker" style="left:85%"></div></div>
+            <div class="fuel-bar turn-bar" title="Turns used against the run turn cap"><div id="fuel-turns-fill" class="fuel-turns-fill" style="width:0%"></div><div id="fuel-turns-marker" class="fuel-marker" style="left:85%"></div></div>
+            <div class="fuel-meta" id="fuel-meta">No run yet — tokens, turns, cache hit % and reserve state appear when a run starts.</div>
+            <div class="run-controls-row">
+              <button class="btn btn-ghost btn-sm" id="btn-wrapup" type="button" disabled title="Steer the lead to finish the current step, verify findings and write the report">⤓ Wrap up</button>
+              <button class="btn btn-ghost btn-sm" id="btn-compact" type="button" disabled title="Ask OpenCode to compact the lead session context">⌁ Compact context</button>
+              <button class="btn btn-ghost btn-sm" id="btn-checkpoint" type="button" disabled title="Write .vouch/checkpoint.md handoff + digest">⚑ Checkpoint</button>
+              <button class="btn btn-ghost btn-sm" id="btn-fresh" type="button" disabled title="Stop this run and start a fresh digest-mode session">⟳ Fresh session</button>
+              <span class="hint" id="run-control-hint">Start a run to enable wrap-up, compaction, checkpoint and fresh session.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col workers-grid">
+          <div class="card workers-card">
+            <div class="card-head"><h3>Workers</h3><span class="hint" id="workers-count">0 workers</span></div>
+            <div id="workers-list" class="workers-list"><div class="empty-mini">Subagents spawned by the lead appear here with their child session, status and report.</div></div>
+          </div>
+          <div class="card instruct-card">
+            <div class="card-head"><h3>Live instruction</h3><span class="hint" id="instruct-state">no live session</span></div>
+            <div class="instruct-grid">
+              <label class="field"><span>Target</span><select id="instruct-target"><option value="lead">lead</option></select></label>
+              <div class="field"><span>Delivery</span>
+                <div class="seg small" id="instruct-delivery">
+                  <button class="seg-btn active" type="button" data-delivery="steer">steer</button>
+                  <button class="seg-btn" type="button" data-delivery="queue">queue</button>
+                </div>
+              </div>
+            </div>
+            <label class="field"><span>Instruction</span><textarea id="instruct-text" rows="3" placeholder="e.g. Focus on the orders API first; skip the marketing site." disabled></textarea></label>
+            <div class="instruct-actions">
+              <button class="btn btn-primary btn-sm" id="btn-instruct" type="button" disabled>⇥ Send instruction</button>
+              <span class="hint" id="instruct-hint">Start a run (Agent or Demo) to send live instructions.</span>
+            </div>
+            <p class="fine"><strong>steer</strong> redirects the agent at its next step; <strong>queue</strong> appends the message after the current turn. Delivered to the live OpenCode session (lead or the selected worker).</p>
+          </div>
+        </div>
+
+        <div class="console-card card">
+          <div class="console-bar">
+            <div class="console-title">
+              <span class="dot dot-red"></span><span class="dot dot-amber"></span><span class="dot dot-green"></span>
+              <span class="console-label">agent stream</span>
+            </div>
+            <div class="console-controls">
+              <label class="mini-check"><input type="checkbox" id="console-autoscroll" checked> autoscroll</label>
+              <button class="link-btn" id="btn-console-copy">copy</button>
+              <button class="link-btn" id="btn-console-clear">clear</button>
+            </div>
+          </div>
+          <div id="console" class="console">
+            <div class="console-empty">Console output streams here: agent text, tool calls, reasoning, errors — each tagged and timestamped.</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card path-card">
+            <div class="card-head"><h3>Agent path</h3><span class="hint" id="path-count">0 steps</span></div>
+            <div id="path-list" class="path-list"><div class="empty-mini">File reads, commands, HTTP calls and writes appear here as the agent works.</div></div>
+          </div>
+          <div class="card artifacts-card">
+            <div class="card-head"><h3>Artifacts produced</h3><span class="hint" id="artifact-count">0 files</span></div>
+            <div id="artifact-list" class="artifact-list"><div class="empty-mini">Files created or modified during the run appear here — click to open.</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== REPORTS ============================== -->
+  <section id="tab-reports" class="tab-panel">
+    <div class="reports-layout">
+      <aside class="reports-side card">
+        <div class="side-head">
+          <div class="seg small" id="report-seg">
+            <button class="seg-btn active" data-seg="reports">Reports</button>
+            <button class="seg-btn" data-seg="findings">Findings</button>
+            <button class="seg-btn" data-seg="evidence">Evidence</button>
+          </div>
+          <input id="report-search" class="search-input" placeholder="Filter by name, class, status…">
+          <button class="btn btn-primary btn-sm" id="btn-draft-report">✦ Draft report from vouch</button>
+        </div>
+        <div id="report-list" class="report-list"></div>
+      </aside>
+      <div class="viewer-pane card">
+        <div class="viewer-empty" id="viewer-empty">
+          <div class="viewer-empty-mark">◈</div>
+          <h3>Select a report, finding or evidence file</h3>
+          <p>Generated reports render here. Vouch findings show proof strength, bound quotes and one-click verification. Evidence previews highlight the bound quote.</p>
+        </div>
+        <div id="viewer-content" class="viewer-content" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== WORKSPACE ============================== -->
+  <section id="tab-workspace" class="tab-panel">
+    <div class="kpi-row" id="kpi-row"></div>
+    <div id="init-banner" class="banner init-banner" hidden>
+      <strong>This workspace is not initialized with vouch yet.</strong>
+      <span class="muted">Initialize the ledger to track assets, evidence-bound findings, budgets and todos.</span>
+      <button class="btn btn-primary btn-sm" id="btn-init-workspace">Initialize vouch</button>
+    </div>
+    <div class="ws-layout">
+      <div class="card assets-card">
+        <div class="card-head"><h3>Attack surface &amp; coverage</h3><span class="hint" id="coverage-label"></span></div>
+        <div id="scope-box" class="scope-box" hidden>
+          <div class="eyebrow">SCOPE.MD</div>
+          <pre id="scope-preview"></pre>
+        </div>
+        <div class="inline-form">
+          <input id="asset-value" placeholder="https://app.example.com/api/orders" list="asset-values-list">
+          <select id="asset-kind">
+            <option value="endpoint">endpoint</option>
+            <option value="domain">domain</option>
+            <option value="subdomain">subdomain</option>
+            <option value="ip">ip</option>
+            <option value="service">service</option>
+            <option value="app">app</option>
+          </select>
+          <button class="btn btn-primary btn-sm" id="btn-asset-add">Add asset</button>
+          <button class="btn btn-ghost btn-sm" id="btn-asset-import-toggle">Import list</button>
+        </div>
+        <div id="asset-import-box" class="import-box" hidden>
+          <textarea id="asset-import-text" rows="4" placeholder="One URL/host per line (comments with # are ignored)"></textarea>
+          <button class="btn btn-primary btn-sm" id="btn-asset-import">Import assets</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Asset</th><th>Kind</th><th>Scope</th><th>Status</th></tr></thead>
+            <tbody id="asset-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card tools-card">
+        <div class="card-head"><h3>Toolbox</h3><span class="hint">runs vouch commands</span></div>
+        <div class="seg small" id="tool-seg">
+          <button class="seg-btn active" data-tool="command">Command</button>
+          <button class="seg-btn" data-tool="finding">Finding</button>
+          <button class="seg-btn" data-tool="bind">Bind evidence</button>
+          <button class="seg-btn" data-tool="fact">Fact</button>
+        </div>
+        <div class="tool-pane" data-tool="command">
+          <label class="field"><span>Source label</span><input id="tool-cmd-source" placeholder="recon / probe"></label>
+          <label class="field"><span>Command — runs through <code>vouch boundary exec</code> (PowerShell)</span><textarea id="tool-cmd" rows="3" placeholder="curl.exe -s -i https://target/api/orders/42"></textarea></label>
+          <button class="btn btn-primary btn-sm" id="btn-tool-cmd">Run framed command</button>
+        </div>
+        <div class="tool-pane" data-tool="finding" hidden>
+          <div class="form-grid2">
+            <label class="field"><span>ID</span><input id="tool-finding-id" placeholder="F-1"></label>
+            <label class="field"><span>Class</span><input id="tool-finding-class" placeholder="idor"></label>
+            <label class="field"><span>Severity</span><select id="tool-finding-severity"><option value="">—</option><option>info</option><option>low</option><option>medium</option><option>high</option><option>critical</option></select></label>
+            <label class="field"><span>Target URL</span><input id="tool-finding-target" placeholder="https://…"></label>
+          </div>
+          <label class="field"><span>Summary</span><input id="tool-finding-summary" placeholder="What is the bug?"></label>
+          <button class="btn btn-primary btn-sm" id="btn-tool-finding">Add finding</button>
+        </div>
+        <div class="tool-pane" data-tool="bind" hidden>
+          <div class="form-grid2">
+            <label class="field"><span>Finding</span><select id="tool-bind-finding"></select></label>
+            <label class="field"><span>Evidence file</span><select id="tool-bind-file"></select></label>
+          </div>
+          <label class="field"><span>Verbatim quote from the evidence file</span><textarea id="tool-bind-quote" rows="2" placeholder='"owner":"alice@example.test"'></textarea></label>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" id="btn-tool-bind">Bind &amp; verify</button>
+            <button class="btn btn-ghost btn-sm" id="btn-tool-verify">Verify selected finding</button>
+          </div>
+        </div>
+        <div class="tool-pane" data-tool="fact" hidden>
+          <label class="field"><span>Fact</span><input id="tool-fact-title" placeholder="Orders API requires no auth on GET"></label>
+          <label class="field"><span>Asset (optional)</span><input id="tool-fact-asset" list="asset-values-list" placeholder="https://…"></label>
+          <button class="btn btn-primary btn-sm" id="btn-tool-fact">Add fact (unlocks todos)</button>
+        </div>
+        <pre id="tool-result" class="tool-result" hidden></pre>
+      </div>
+
+      <div class="card todos-card">
+        <div class="card-head"><h3>Todo chain</h3><button class="link-btn" id="btn-todo-sync">sync</button></div>
+        <div class="inline-form">
+          <input id="todo-title" placeholder="Next step…">
+          <select id="todo-after"><option value="">no dependency</option></select>
+          <button class="btn btn-primary btn-sm" id="btn-todo-add">Add</button>
+        </div>
+        <div id="todo-list" class="todo-list"></div>
+      </div>
+
+      <div class="card nodes-card">
+        <div class="card-head"><h3>Exploration graph</h3><span class="hint" id="nodes-count">0 nodes</span></div>
+        <div id="node-list" class="node-list"></div>
+      </div>
+
+      <div class="card mcp-card" id="mcp-card">
+        <div class="card-head"><h3>MCP servers</h3><div class="card-tools"><span class="hint" id="mcp-summary">—</span><button class="link-btn" id="btn-mcp-refresh" type="button">refresh</button></div></div>
+        <div id="mcp-list" class="mcp-list"><div class="empty-state">Loading MCP servers…</div></div>
+        <p class="fine" id="mcp-fine">OpenCode MCP servers expose extra tools (e.g. Caido) to the agent. Connect or disconnect here; the agent sees the change on its next step.</p>
+      </div>
+
+      <div class="card subagents-card" id="subagents-card">
+        <div class="card-head"><h3>Sub-agents</h3><span class="hint" id="subagents-count">—</span></div>
+        <div class="seg small" id="subagent-seg">
+          <button class="seg-btn active" type="button" data-subagent-view="active" title="Sub-agents dispatched by the live run">Active sub-agents</button>
+          <button class="seg-btn" type="button" data-subagent-view="old" title="Sub-agents from earlier runs in this workspace">Old sub-agents</button>
+        </div>
+        <div id="subagent-active" class="subagent-pane"></div>
+        <div id="subagent-old" class="subagent-pane" hidden></div>
+      </div>
+
+      <div class="card budgets-card" id="budgets-card">
+        <div class="card-head"><h3>Budgets</h3><span class="hint">wrap-up reserve</span></div>
+        <div id="budget-list" class="budget-list"></div>
+        <div class="inline-form compact">
+          <input id="budget-name" placeholder="name">
+          <input id="budget-tokens" type="number" placeholder="tokens">
+          <input id="budget-turns" type="number" placeholder="turns">
+          <button class="btn btn-primary btn-sm" id="btn-budget-add">Set</button>
+        </div>
+      </div>
+
+      <div class="card lessons-card">
+        <div class="card-head"><h3>Lessons loop</h3><button class="link-btn" id="btn-lesson-sync">sync</button></div>
+        <div class="mode-row">
+          <span class="hint">mode</span>
+          <div class="seg small" id="lesson-mode-seg">
+            <button class="seg-btn" data-lesson-mode="off">off</button>
+            <button class="seg-btn" data-lesson-mode="shadow">shadow</button>
+            <button class="seg-btn" data-lesson-mode="inject">inject</button>
+          </div>
+          <span id="lesson-counts" class="hint"></span>
+        </div>
+        <div id="lesson-list" class="lesson-list"></div>
+      </div>
+
+      <div class="card prompt-card">
+        <div class="card-head"><h3>Prompt telemetry</h3><span class="hint">context composition</span></div>
+        <div id="prompt-stats" class="prompt-stats"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<datalist id="asset-values-list"></datalist>
+
+<div id="toasts" class="toasts"></div>
+
+<div id="modal" class="modal">
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="modal-title"></h3>
+      <button class="btn btn-icon btn-sm" id="btn-modal-close" title="Close">✕</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+    <div id="modal-actions" class="modal-actions"></div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

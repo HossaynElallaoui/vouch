@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.env
+.vouch/
+node_modules/
+opencode/mcp/**/node_modules/
+
+# Secrets / machine-local OpenCode config — never commit these
+opencode/opencode.jsonc
+opencode/service.json
+*.local.json
+*.local.jsonc

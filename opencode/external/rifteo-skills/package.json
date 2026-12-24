@@ -1,0 +1,14 @@
+{
+  "name": "rifteo-skills",
+  "version": "1.0.0",
+  "description": "Rifteo agent skills for pentesters, auditors, and security practitioners",
+  "type": "module",
+  "scripts": {
+    "generate": "node .github/scripts/generate-find-skills.mjs"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rifteo/skills"
+  }
+}
