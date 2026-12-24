@@ -16,6 +16,7 @@ Rifteo contexts/skills and helper scripts.
 | `external/rifteo-skills/` | Clone of [Rifteo/skills](https://github.com/Rifteo/skills) (39 extra skills). |
 | `external/rifteo-contexts/` | Clone of [Rifteo/contexts](https://github.com/Rifteo/contexts) (5 engagement contexts: web app, AD, cloud, code audit, Burp MCP). |
 | `security/` | `skill-index.md` + `context-index.md` (grep-able indexes), `helper-reference.md` (WSL/Caido/free-intel details), `rebuild-index.py`, `update.ps1`, `update-all.ps1`, `new-engagement.ps1`. |
+| `models.md` / `models.json` | Current model inventory generated from the local `opencode.jsonc` **without API keys**: configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI) and their 140 models, the 9 built-in `opencode/*` models, agent model tiering and Pack A policy. |
 
 Paths inside the copied agents/indexes use `%USERPROFILE%` instead of a machine-specific
 user name. The third-party `external/` trees keep their own licenses.
@@ -23,8 +24,11 @@ user name. The third-party `external/` trees keep their own licenses.
 ## Not included (on purpose)
 
 - **`opencode.jsonc`** — the live OpenCode config holds API keys and machine-specific
-  paths, so it is intentionally not committed. Create `~/.config/opencode/opencode.jsonc`
-  yourself with your providers and keys. The policy the dashboard expects (Pack A) is:
+  paths, so it is intentionally not committed. The providers, base URLs, env var names,
+  model lists and agent tiering are mirrored (keys omitted) in
+  [`models.md`](models.md) / [`models.json`](models.json). Create
+  `~/.config/opencode/opencode.jsonc` yourself with your providers and keys. The policy
+  the dashboard expects (Pack A) is:
   - deny the native `skill` tool (`permissions: [{ "action": "skill", "resource": "*", "effect": "deny" }]`)
   - `warming: false`, `tool_output: { "max_lines": 150, "max_bytes": 16384 }`,
     `compaction: { "auto": true, "keep": { "tokens": 10000 }, "buffer": "20%" }`

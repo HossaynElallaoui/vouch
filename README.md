@@ -341,8 +341,10 @@ vouch integrates with: `AGENTS.md` routing, the `security-lead` / `security-help
 agents, slash commands (`/hunt`, `/chain`, `/triage`, `/report`, `/intel`, `/setup`,
 `/vouch`), 889 local security skills plus the Rifteo skills and engagement contexts, and
 the helper scripts (`rebuild-index.py`, `update.ps1`, `update-all.ps1`,
-`new-engagement.ps1`). Paths in the copied files use `%USERPROFILE%`; third-party
-`external/` trees keep their own licenses.
+`new-engagement.ps1`). `opencode/models.md` and `opencode/models.json` list the current
+configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI), their 140 models, the
+built-in `opencode/*` free models and the agent model tiering. Paths in the copied files
+use `%USERPROFILE%`; third-party `external/` trees keep their own licenses.
 
 **`opencode.jsonc` is intentionally not committed** — it holds live provider API keys and
 machine-specific paths. See [`opencode/README.md`](opencode/README.md) for the settings the
