@@ -133,6 +133,14 @@ def build_digest(ws: Path, max_bytes: int = DEFAULT_DIGEST_BYTES, *,
             events = [dict(r) for r in reversed(con.execute(
                 "SELECT ts, action, detail FROM events ORDER BY id DESC LIMIT 8").fetchall())]
             budgets = telemetry.list_budgets(con)
+            ev_total = int(con.execute("SELECT COUNT(*) AS c FROM evidence").fetchone()["c"])
+            if ev_total:
+                ev_ok = sum(1 for r in ledger.verify_all_findings(
+                    con, ws, log_event=False)["results"] if r["ok"])
+                ev_rows = int(con.execute(
+                    "SELECT COUNT(*) AS c FROM evidence WHERE verified=1").fetchone()["c"])
+            else:
+                ev_ok = ev_rows = 0
         finally:
             con.close()
 
@@ -164,6 +172,11 @@ def build_digest(ws: Path, max_bytes: int = DEFAULT_DIGEST_BYTES, *,
         lines.append("Only confirmed/fixed findings with verified evidence are reportable.")
     else:
         lines.append("- none recorded")
+    if initialized and ev_total:
+        noun = "finding" if ev_ok == 1 else "findings"
+        lines.append(f"- evidence: {ev_rows} bound row(s), {ev_ok} {noun} fully verified on disk")
+        if ev_ok < len([1 for s, _ in findings if s in ledger.PROOF_STATUSES]):
+            lines.append("- run `vouch finding verify-all` to locate stale/tampered evidence")
     lines.append("")
 
     lines.append(f"## Ready todos ({len(todos)})")

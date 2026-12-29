@@ -1,5 +1,5 @@
 ---
-description: Show vouch engagement status (coverage, findings, budgets, lessons)
+description: Show vouch engagement status (coverage, findings, budgets, lessons, pipeline)
 agent: security-helper
 subagent: true
 ---
@@ -13,6 +13,7 @@ Use the workspace path from the arguments, or the current engagement folder if n
 3. `vouch finding list --workspace <engagement>`
 4. `vouch todo list --workspace <engagement>`
 5. `vouch lesson mode` and `vouch lesson stats`
+6. `vouch pipeline status --workspace <engagement>` (when initialized)
 
 Do not modify anything. Summarize:
 - in-scope vs tested assets, coverage %, and the top untested assets
@@ -20,3 +21,4 @@ Do not modify anything. Summarize:
 - open/ready/blocked todos
 - budget states (and whether any is in wrap_up/exceeded)
 - lesson mode and counts
+- pipeline status: stage runs/releases, any paused stage reason, and pending human promotion decisions (do not decide them)

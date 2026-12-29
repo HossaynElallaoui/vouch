@@ -16,10 +16,12 @@ VOUCH = ROOT / "vouch.py"
 
 
 def run(ws: Path, lib: Path, *args: str, input_text: str | None = None,
-        expect: int | None = 0) -> subprocess.CompletedProcess:
+        expect: int | None = 0, env_extra: dict | None = None) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["VOUCH_LIBRARY_DB"] = str(lib)
     env["VOUCH_WORKSPACE"] = str(ws)
+    if env_extra:
+        env.update(env_extra)
     r = subprocess.run([sys.executable, str(VOUCH), *args], capture_output=True,
                        text=True, env=env, input=input_text, cwd=str(ROOT))
     if expect is not None and r.returncode != expect:
@@ -32,6 +34,553 @@ def run(ws: Path, lib: Path, *args: str, input_text: str | None = None,
 def jrun(ws: Path, lib: Path, *args: str, **kw) -> dict:
     r = run(ws, lib, *args, **kw)
     return json.loads(r.stdout)
+
+
+def test_pipeline(base: Path) -> None:
+    """Modular pipeline: contract, isolation, resume/budgets/HITL, VulnMCP, releases."""
+    plib = base / "pipe-library.db"
+
+    # --- pipeline init requires scope.md ---
+    nosc = base / "pipe-noscope"
+    nosc.mkdir()
+    r = run(nosc, plib, "pipeline", "init", expect=1)
+    assert "scope.md" in r.stderr, r.stderr
+
+    pws = base / "pipe-eng"
+    pws.mkdir()
+    scope_text = ("# Pipe Program\n"
+                  "In scope: https://app.example.test https://api.example.test\n"
+                  "Also example.test and 203.0.113.5\n")
+    (pws / "scope.md").write_text(scope_text, encoding="utf-8")
+    init = jrun(pws, plib, "pipeline", "init", "--name", "Pipe Program",
+                "--rate-rps", "1000", "--concurrency", "1",
+                "--budget-tokens", "5000", "--budget-calls", "10", "--wall-seconds", "60")
+    assert init["ok"] and init["program"]["program_id"].startswith("prog_")
+    assert (pws / ".vouch" / "pipeline" / "pipeline.json").is_file()
+    prog_id = init["program"]["program_id"]
+    show = jrun(pws, plib, "pipeline", "show")
+    assert show["program"]["program_id"] == prog_id
+    assert {"osint", "intel", "dast", "pentest"} <= set(show["stage_modules"])
+    assert show["pipeline"]["id"] == "default-web"
+
+    # scope.md drift is refused until scope-refresh
+    (pws / "scope.md").write_text(scope_text + "\nAdded later\n", encoding="utf-8")
+    r = run(pws, plib, "pipeline", "run", "--stage", "osint", expect=1)
+    assert "scope.md changed" in r.stderr and "scope-refresh" in r.stderr, r.stderr
+    (pws / "scope.md").write_text(scope_text, encoding="utf-8")
+    refreshed = jrun(pws, plib, "pipeline", "scope-refresh")
+    assert refreshed["ok"] and refreshed["scope_snapshot"].startswith("sha256:")
+
+    # --- pipeline validation: defaults, missing required port, type mismatch ---
+    val = jrun(pws, plib, "pipeline", "validate")
+    assert val["validation"]["pipeline_id"] == "default-web"
+    assert val["validation"]["stage_count"] == 4
+    bad = {"apiVersion": "pipeline/v1", "id": "bad", "version": "1", "stages": [
+        {"id": "pentest", "module": "pentest", "inputs": {}},
+        {"id": "osint", "module": "osint", "inputs": {}}]}
+    badf = base / "pipe-bad.json"
+    badf.write_text(json.dumps(bad), encoding="utf-8")
+    r = run(pws, plib, "pipeline", "validate", "--file", str(badf), expect=1)
+    assert "required input port" in r.stderr, r.stderr
+    bad2 = {"apiVersion": "pipeline/v1", "id": "bad2", "version": "1", "stages": [
+        {"id": "osint", "module": "osint", "inputs": {}},
+        {"id": "dast", "module": "dast",
+         "inputs": {"targets": [{"from": "osint", "port": "leads"}]}}]}
+    bad2f = base / "pipe-bad2.json"
+    bad2f.write_text(json.dumps(bad2), encoding="utf-8")
+    r = run(pws, plib, "pipeline", "validate", "--file", str(bad2f), expect=1)
+    assert "type mismatch" in r.stderr, r.stderr
+
+    # --- custom pluggable stage + command adapters (isolated per-unit scripts) ---
+    marker_py = base / "marker_adapter.py"
+    marker_py.write_text(
+        "import hashlib, json, os\n"
+        "from pathlib import Path\n"
+        "ws = Path(os.environ['VOUCH_WORKSPACE'])\n"
+        "inp = json.loads(Path(os.environ['VOUCH_STAGE_INPUT']).read_text(encoding='utf-8'))\n"
+        "unit = inp['unit_artifact']\n"
+        "val = unit['payload']['value']\n"
+        "with (ws / 'marker-counter.txt').open('a', encoding='utf-8') as f:\n"
+        "    f.write(val + '\\n')\n"
+        "safe = hashlib.sha1(val.encode('utf-8')).hexdigest()[:12]\n"
+        "ev = ws / 'evidence' / ('marker-' + safe + '.txt')\n"
+        "ev.parent.mkdir(parents=True, exist_ok=True)\n"
+        "ev.write_text('marker probe ' + val, encoding='utf-8')\n"
+        "rel = 'evidence/marker-' + safe + '.txt'\n"
+        "sha = hashlib.sha256(ev.read_bytes()).hexdigest()\n"
+        "ref = [{'path': rel, 'sha256': sha, 'kind': 'probe'}]\n"
+        "badref = [{'path': rel, 'sha256': '0' * 64, 'kind': 'probe'}]\n"
+        "res = {'artifacts': [\n"
+        "  {'type': 'lead', 'subtype': 'idor',\n"
+        "   'payload': {'class': 'idor', 'target': val, 'severity': 'medium', 'confidence': 0.8},\n"
+        "   'dedupe_key': 'lead:' + val, 'origin': 'inferred', 'trust': 'inferred',\n"
+        "   'evidence_refs': ref, 'signal': {'score': 0.8}},\n"
+        "  {'type': 'lead', 'subtype': 'noise',\n"
+        "   'payload': {'class': 'noise', 'target': val, 'severity': 'low', 'confidence': 0.2},\n"
+        "   'dedupe_key': 'lead-noise:' + val, 'origin': 'inferred', 'trust': 'inferred',\n"
+        "   'evidence_refs': ref, 'signal': {'score': 0.2}},\n"
+        "  {'type': 'lead', 'subtype': 'bad',\n"
+        "   'payload': {'class': 'bad', 'target': val, 'severity': 'low', 'confidence': 0.9},\n"
+        "   'dedupe_key': 'lead-bad:' + val, 'origin': 'inferred', 'trust': 'inferred',\n"
+        "   'evidence_refs': badref, 'signal': {'score': 0.9}},\n"
+        " ], 'usage': {'tokens': 25, 'calls': 1}}\n"
+        "Path(os.environ['VOUCH_STAGE_OUTPUT']).write_text(json.dumps(res), encoding='utf-8')\n",
+        encoding="utf-8")
+    pentest_py = base / "pentest_adapter.py"
+    pentest_py.write_text(
+        "import hashlib, json, os\n"
+        "from pathlib import Path\n"
+        "ws = Path(os.environ['VOUCH_WORKSPACE'])\n"
+        "inp = json.loads(Path(os.environ['VOUCH_STAGE_INPUT']).read_text(encoding='utf-8'))\n"
+        "lead = inp['unit_artifact']\n"
+        "val = lead['payload']['target']\n"
+        "safe = hashlib.sha1(val.encode('utf-8')).hexdigest()[:12]\n"
+        "ev = ws / 'evidence' / ('pentest-' + safe + '.txt')\n"
+        "ev.parent.mkdir(parents=True, exist_ok=True)\n"
+        "ev.write_text('confirmed exploit ' + val, encoding='utf-8')\n"
+        "rel = 'evidence/pentest-' + safe + '.txt'\n"
+        "sha = hashlib.sha256(ev.read_bytes()).hexdigest()\n"
+        "res = {'artifacts': [{\n"
+        "  'type': 'finding', 'subtype': 'idor',\n"
+        "  'payload': {'class': 'idor', 'target': val, 'severity': 'high', 'summary': 'confirmed'},\n"
+        "  'dedupe_key': 'finding:' + val, 'origin': 'observed', 'trust': 'observed',\n"
+        "  'evidence_refs': [{'path': rel, 'sha256': sha, 'kind': 'http'}],\n"
+        "  'signal': {'score': 0.95}}],\n"
+        " 'usage': {'tokens': 70, 'calls': 1}}\n"
+        "Path(os.environ['VOUCH_STAGE_OUTPUT']).write_text(json.dumps(res), encoding='utf-8')\n",
+        encoding="utf-8")
+    marker_manifest = {
+        "apiVersion": "pipeline/v1", "kind": "StageModule",
+        "metadata": {"id": "marker", "version": "1.0.0", "title": "Test marker",
+                     "category": "test"},
+        "inputs": [{"port": "targets", "accepts": ["asset"], "required": True}],
+        "outputs": [{"port": "leads", "emits": ["lead"]},
+                    {"port": "coverage", "emits": ["coverage"]}],
+        "execution": {"adapter": "command", "unit_source": "asset",
+                      "time_cap_seconds": 30, "max_units": 0},
+        "promotion": {"lead": {"require_evidence_refs": True, "min_signal": 0.5},
+                      "coverage": {"always": True}},
+        "ai": {"plane": "custom",
+               "budget": {"tokens": 0, "calls": 0, "wall_seconds": 30}},
+        "knowledge_access": {"mode": "none"},
+    }
+    stages_dir = pws / ".vouch" / "pipeline" / "stages"
+    stages_dir.mkdir(parents=True, exist_ok=True)
+    (stages_dir / "marker.json").write_text(json.dumps(marker_manifest), encoding="utf-8")
+    mods = jrun(pws, plib, "pipeline", "stages")["stage_modules"]
+    assert any(m["id"] == "marker" for m in mods), mods
+
+    custom_def = {
+        "apiVersion": "pipeline/v1", "id": "custom-web", "version": "1",
+        "stages": [
+            {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+            {"id": "marker", "module": "marker", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}]},
+             "config": {"command": [sys.executable, str(marker_py)]}},
+            {"id": "pentest", "module": "pentest", "version": "1.0.0",
+             "inputs": {
+                 "targets": [{"from": "osint", "port": "assets"}],
+                 "leads": [{"from": "marker", "port": "leads"}],
+             },
+             "config": {"command": [sys.executable, str(pentest_py)]}},
+        ],
+    }
+    custom_file = base / "custom-pipeline.json"
+    custom_file.write_text(json.dumps(custom_def), encoding="utf-8")
+    defined = jrun(pws, plib, "pipeline", "define", str(custom_file))
+    assert defined["validation"]["stage_count"] == 3
+
+    # --- max_units pause/resume + idempotent units (no re-runs) ---
+    r1 = jrun(pws, plib, "pipeline", "run", "--max-units", "1")
+    assert r1["status"] == "paused", r1
+    st = {s["stage_id"]: s for s in r1["stages"]}
+    assert st["osint"]["status"] == "completed", st["osint"]
+    assert st["marker"]["status"] == "paused", st["marker"]
+    assert st["marker"]["units"].get("done") == 1, st["marker"]
+    assert st["marker"]["units"].get("pending") == 3, st["marker"]
+    assert len((pws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 1
+    prid = r1["id"]
+
+    r2 = jrun(pws, plib, "pipeline", "resume", prid, "--max-units", "2")
+    st = {s["stage_id"]: s for s in r2["stages"]}
+    assert r2["status"] == "paused", r2
+    assert st["marker"]["units"].get("done") == 3 and st["marker"]["units"].get("pending") == 1
+    assert len((pws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 3
+
+    # --- promotion gates (signal + evidence hash) + human gate pause ---
+    r3 = jrun(pws, plib, "pipeline", "resume", prid)
+    assert r3["status"] == "awaiting_human", r3
+    st = {s["stage_id"]: s for s in r3["stages"]}
+    assert st["marker"]["status"] == "completed"
+    sup = st["marker"]["promotion"]["suppressed"]
+    assert sup.get("below_threshold") == 4 and sup.get("invalid_evidence") == 4, sup
+    assert st["pentest"]["status"] == "awaiting_human"
+    assert len(st["pentest"]["promotion"]["pending"]) == 4
+    assert len((pws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 4
+    rel = jrun(pws, plib, "pipeline", "release", "show", st["marker"]["release_id"])
+    leads_in_rel = [a for a in rel["artifacts"] if a["type"] == "lead"]
+    assert len(leads_in_rel) == 4, leads_in_rel
+    assert all(a["trust"] == "inferred" for a in leads_in_rel)
+    assert rel["suppressed"] == {"below_threshold": 4, "invalid_evidence": 4}, rel["suppressed"]
+
+    status = jrun(pws, plib, "pipeline", "status", prid)
+    assert status["status"] == "awaiting_human" and len(status["pending_decisions"]) == 4
+    pen_run = st["pentest"]["run_id"]
+    pending = st["pentest"]["promotion"]["pending"]
+    dec = jrun(pws, plib, "pipeline", "decide", pen_run, pending[0], "reject",
+               "--note", "not exploitable")
+    assert dec["decision"] == "rejected" and dec["pending_remaining"] == 3
+    for aid in pending[1:]:
+        jrun(pws, plib, "pipeline", "decide", pen_run, aid, "approve", "--note", "verified")
+    r4 = jrun(pws, plib, "pipeline", "resume", prid)
+    assert r4["status"] == "completed", r4
+    st4 = {s["stage_id"]: s for s in r4["stages"]}
+    assert st4["pentest"]["status"] == "completed"
+    assert st4["pentest"]["promotion"]["suppressed"].get("human_rejected") == 1
+    pen_rel = jrun(pws, plib, "pipeline", "release", "show", st4["pentest"]["release_id"])
+    rel_findings = [a for a in pen_rel["artifacts"] if a["type"] == "finding"]
+    assert len(rel_findings) == 3, rel_findings
+    assert pen_rel["suppressed"].get("human_rejected") == 1
+    all_findings = jrun(pws, plib, "pipeline", "artifact", "list", "--type", "finding")["artifacts"]
+    assert len(all_findings) == 4
+    shown = jrun(pws, plib, "pipeline", "artifact", "show", all_findings[0]["artifact_id"])
+    assert shown["artifact_id"] == all_findings[0]["artifact_id"]
+
+    # --- budget pause/resume (tokens reported by adapter) ---
+    bws = base / "pipe-budget"
+    bws.mkdir()
+    (bws / "scope.md").write_text("In scope https://a.example.test https://b.example.test\n",
+                                  encoding="utf-8")
+    jrun(bws, plib, "pipeline", "init", "--rate-rps", "1000")
+    bdir = bws / ".vouch" / "pipeline" / "stages"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "marker.json").write_text(json.dumps(marker_manifest), encoding="utf-8")
+    budget_def = {
+        "apiVersion": "pipeline/v1", "id": "budget-web", "version": "1",
+        "stages": [
+            {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+            {"id": "marker", "module": "marker", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}]},
+             "config": {"command": [sys.executable, str(marker_py)],
+                        "budget": {"tokens": 10, "calls": 10, "wall_seconds": 30}}},
+        ],
+    }
+    bdef = base / "budget-pipeline.json"
+    bdef.write_text(json.dumps(budget_def), encoding="utf-8")
+    jrun(bws, plib, "pipeline", "define", str(bdef))
+    br1 = jrun(bws, plib, "pipeline", "run")
+    assert br1["status"] == "paused", br1
+    bst = {s["stage_id"]: s for s in br1["stages"]}
+    assert bst["marker"]["status"] == "paused"
+    assert "budget:tokens" in bst["marker"]["pause_reason"], bst["marker"]
+    assert bst["marker"]["units"].get("done") == 1 and bst["marker"]["units"].get("pending") == 1
+    br2 = jrun(bws, plib, "pipeline", "resume", br1["id"], "--budget-tokens", "100")
+    assert br2["status"] == "completed", br2
+    bst2 = {s["stage_id"]: s for s in br2["stages"]}
+    assert bst2["marker"]["status"] == "completed"
+    assert len((bws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 2
+
+    # --- release export/import, digest verification, cross-program isolation ---
+    osint_rel = None
+    for s in r4["stages"]:
+        if s["stage_id"] == "osint":
+            osint_rel = s["release_id"]
+    assert osint_rel
+    bundle_path = base / "osint-release.json"
+    exp = jrun(pws, plib, "pipeline", "release", "export", osint_rel,
+               "--file", str(bundle_path))
+    assert exp["ok"] and bundle_path.is_file() and exp["artifacts"] == 5, exp
+
+    tampered_path = base / "tampered-release.json"
+    bundle_data = json.loads(bundle_path.read_text(encoding="utf-8"))
+    for a in bundle_data["artifacts"]:
+        if a["type"] == "asset":
+            a["payload"]["value"] = "https://evil.example.test"
+            break
+    tampered_path.write_text(json.dumps(bundle_data), encoding="utf-8")
+    tws = base / "pipe-tamper"
+    tws.mkdir()
+    r = run(tws, plib, "pipeline", "release", "import", str(tampered_path), expect=1)
+    assert "digest mismatch" in r.stderr, r.stderr
+
+    fws = base / "pipe-fresh"
+    fws.mkdir()
+    imp = jrun(fws, plib, "pipeline", "release", "import", str(bundle_path))
+    assert imp["adopted_program"] is True and imp["program_id"] == prog_id, imp
+    farts = jrun(fws, plib, "pipeline", "artifact", "list", "--type", "asset")["artifacts"]
+    assert len(farts) == 4
+
+    ows = base / "pipe-other"
+    ows.mkdir()
+    (ows / "scope.md").write_text("# Other\nIn scope: https://other.example.test\n",
+                                  encoding="utf-8")
+    jrun(ows, plib, "pipeline", "init", "--name", "Other")
+    r = run(ows, plib, "pipeline", "release", "import", str(bundle_path), expect=None)
+    assert r.returncode == 2 and "cross-program" in r.stderr, (r.returncode, r.stderr)
+
+    # an uninitialized workspace with a conflicting scope.md cannot adopt the bundle
+    cws = base / "pipe-conflicting-scope"
+    cws.mkdir()
+    (cws / "scope.md").write_text("# Different Auth\nIn scope: https://different.example.test\n",
+                                  encoding="utf-8")
+    r = run(cws, plib, "pipeline", "release", "import", str(bundle_path), expect=None)
+    assert r.returncode == 2 and "different scope.md" in r.stderr, (r.returncode, r.stderr)
+
+    # standalone stage in a fresh workspace from an exported bundle + config
+    sws = base / "pipe-standalone"
+    sws.mkdir()
+    sdir = sws / ".vouch" / "pipeline" / "stages"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "marker.json").write_text(json.dumps(marker_manifest), encoding="utf-8")
+    scfg = base / "standalone-cfg.json"
+    scfg.write_text(json.dumps({"command": [sys.executable, str(marker_py)]}),
+                    encoding="utf-8")
+    sr = jrun(sws, plib, "pipeline", "run", "--stage", "marker",
+              "--input-release", str(bundle_path), "--config", str(scfg))
+    assert sr["status"] == "completed", sr
+    sst = sr["stages"][0]
+    assert sst["stage_id"] == "marker" and sst["release_id"]
+    assert len((sws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 4
+    srel = jrun(sws, plib, "pipeline", "release", "show", sst["release_id"])
+    assert len([a for a in srel["artifacts"] if a["type"] == "lead"]) == 4
+
+    # --- VulnMCP knowledge gateway: sanitization, cache, read-only, cards ---
+    klib = base / "pipe-knowledge-library.db"
+    mcp_log = base / "mcp-log.jsonl"
+    fake_mcp = base / "fake_mcp.py"
+    fake_mcp.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "log = Path(sys.argv[1])\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    mid = msg.get('id')\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05', 'capabilities': {},\n"
+        "            'serverInfo': {'name': 'fake-vulnmcp', 'version': '1'}}}), flush=True)\n"
+        "    elif method == 'notifications/initialized':\n"
+        "        continue\n"
+        "    elif method == 'tools/call':\n"
+        "        params = msg.get('params') or {}\n"
+        "        with log.open('a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps({'tool': params.get('name'),\n"
+        "                                'args': params.get('arguments')}) + '\\n')\n"
+        "        body = {'vulnerabilities': [\n"
+        "            {'id': 'CVE-2026-0001', 'title': 'SQL injection in ExampleProduct',\n"
+        "             'source': 'https://intel.example.test/CVE-2026-0001'},\n"
+        "            {'id': 'CVE-2026-0002', 'title': 'Auth bypass in ExampleProduct',\n"
+        "             'source': 'https://intel.example.test/CVE-2026-0002'}]}\n"
+        "        result = {'content': [{'type': 'text', 'text': json.dumps(body)}],\n"
+        "                  'isError': False}\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': result}), flush=True)\n",
+        encoding="utf-8")
+    mcp_env = {"VOUCH_VULNMCP_CMD": f'"{sys.executable}" "{fake_mcp}" "{mcp_log}"'}
+    kws = base / "pipe-knowledge-ws"
+    kws.mkdir()
+    kparams = {"cwe": "CWE-89", "product": "Example", "author": "alice",
+               "target": "https://secret.example/path", "program_id": "prog_x",
+               "description": "see https://secret.example/a and 10.0.0.1"}
+    q1 = jrun(kws, klib, "knowledge", "query", "search_vulnerabilities",
+              "--params", json.dumps(kparams), env_extra=mcp_env)
+    assert q1["ok"] and q1["cache_hit"] is False
+    assert set(q1["redacted_keys"]) >= {"target", "program_id"}, q1
+    assert q1["params"]["product"] == "Example" and q1["params"]["author"] == "alice"
+    assert "target" not in q1["params"]
+    assert "[url]" in q1["params"]["description"] and "[ip]" in q1["params"]["description"]
+    assert len(mcp_log.read_text(encoding="utf-8").splitlines()) == 1
+    q2 = jrun(kws, klib, "knowledge", "query", "search_vulnerabilities",
+              "--params", json.dumps(kparams), env_extra=mcp_env)
+    assert q2["cache_hit"] is True
+    assert len(mcp_log.read_text(encoding="utf-8").splitlines()) == 1
+    r = run(kws, klib, "knowledge", "query", "create_sighting",
+            "--params", '{"vuln_id":"CVE-2026-0001"}', expect=2, env_extra=mcp_env)
+    assert r.stderr.startswith("REFUSED:") and "read-only allowlist" in r.stderr, r.stderr
+    assert len(mcp_log.read_text(encoding="utf-8").splitlines()) == 1
+    seed = jrun(kws, klib, "knowledge", "cards", "seed", "--cwe", "CWE-89",
+                "--limit", "2", env_extra=mcp_env)
+    assert len(seed["created"]) == 2 and all(c["status"] == "draft" for c in seed["created"])
+    assert len(mcp_log.read_text(encoding="utf-8").splitlines()) == 2
+    seed2 = jrun(kws, klib, "knowledge", "cards", "seed", "--cwe", "CWE-89",
+                 "--limit", "2", env_extra=mcp_env)
+    assert seed2["cache_hit"] is True and seed2["skipped"] == 2 and len(seed2["created"]) == 0
+    card = seed["created"][0]
+    approved = jrun(kws, klib, "knowledge", "cards", "approve", card["id"])
+    assert approved["card"]["status"] == "active"
+    added = jrun(kws, klib, "knowledge", "cards", "add", "Review auth flow",
+                 "--category", "CWE-287", "--body", "Check session fixation",
+                 "--source", "https://example.test/writeup")
+    assert added["card"]["status"] == "draft"
+    rendered = jrun(kws, klib, "knowledge", "cards", "render", "--category", "CWE-89")
+    assert card["title"] in rendered["text"], rendered
+
+    # --- intel stage consumes VulnMCP via the gateway (sanitized, advisory) ---
+    iws = base / "pipe-intel"
+    iws.mkdir()
+    (iws / "scope.md").write_text("# Intel\nIn scope: https://app.intel.test\n",
+                                  encoding="utf-8")
+    jrun(iws, klib, "pipeline", "init", "--rate-rps", "1000")
+    idir = iws / ".vouch" / "pipeline" / "stages"
+    idir.mkdir(parents=True, exist_ok=True)
+    seed_manifest = {
+        "apiVersion": "pipeline/v1", "kind": "StageModule",
+        "metadata": {"id": "seedasset", "version": "1.0.0", "title": "Seed asset",
+                     "category": "test"},
+        "inputs": [],
+        "outputs": [{"port": "assets", "emits": ["asset"]},
+                    {"port": "coverage", "emits": ["coverage"]}],
+        "execution": {"adapter": "command", "unit_source": "scope",
+                      "time_cap_seconds": 30, "max_units": 0},
+        "promotion": {"asset": {"require_trust": ["observed"]},
+                      "coverage": {"always": True}},
+        "ai": {"plane": "none",
+               "budget": {"tokens": 0, "calls": 0, "wall_seconds": 30}},
+        "knowledge_access": {"mode": "none"},
+    }
+    (idir / "seedasset.json").write_text(json.dumps(seed_manifest), encoding="utf-8")
+    seed_py = base / "seed_adapter.py"
+    seed_py.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "res = {'artifacts': [{\n"
+        "  'type': 'asset', 'subtype': 'endpoint',\n"
+        "  'payload': {'kind': 'endpoint', 'value': 'https://app.intel.test/api',\n"
+        "              'attributes': {'product': 'ExampleProduct', 'version': '1.2'},\n"
+        "              'source': 'adapter'},\n"
+        "  'dedupe_key': 'asset:endpoint:https://app.intel.test/api',\n"
+        "  'origin': 'observed', 'trust': 'observed',\n"
+        "  'signal': {'score': 0.7}}]}\n"
+        "Path(os.environ['VOUCH_STAGE_OUTPUT']).write_text(json.dumps(res), encoding='utf-8')\n",
+        encoding="utf-8")
+    intel_def = {
+        "apiVersion": "pipeline/v1", "id": "intel-web", "version": "1",
+        "stages": [
+            {"id": "seedasset", "module": "seedasset", "version": "1.0.0",
+             "inputs": {}, "config": {"command": [sys.executable, str(seed_py)]}},
+            {"id": "intel", "module": "intel", "version": "1.0.0",
+             "inputs": {"sources": [{"from": "seedasset", "port": "assets"}]}},
+        ],
+    }
+    idef = base / "intel-pipeline.json"
+    idef.write_text(json.dumps(intel_def), encoding="utf-8")
+    jrun(iws, klib, "pipeline", "define", str(idef))
+    before_log = len(mcp_log.read_text(encoding="utf-8").splitlines())
+    ir = jrun(iws, klib, "pipeline", "run", env_extra=mcp_env)
+    assert ir["status"] == "completed", ir
+    ist = {s["stage_id"]: s for s in ir["stages"]}
+    assert ist["intel"]["status"] == "completed", ist["intel"]
+    assert ist["intel"]["usage"].get("knowledge_calls") == 1
+    assert ist["intel"]["usage"].get("calls") == 1
+    iarts = jrun(iws, klib, "pipeline", "artifact", "list", "--type", "intel")["artifacts"]
+    assert len(iarts) == 1, iarts
+    ipayload = iarts[0]["payload"]
+    assert ipayload["tool"] == "search_vulnerabilities"
+    assert ipayload["query"] == {"product": "ExampleProduct", "version": "1.2",
+                                 "per_page": 5}, ipayload["query"]
+    assert ipayload["advisory_only"] is True
+    assert len(ipayload["result"]["vulnerabilities"]) == 2
+    assert "app.intel.test" not in json.dumps(ipayload["query"])
+    after_log = mcp_log.read_text(encoding="utf-8").splitlines()
+    assert len(after_log) == before_log + 1
+    assert "intel.test" not in after_log[-1], after_log[-1]
+    evs = jrun(iws, klib, "events", "--grep", "knowledge.query")
+    assert any("search_vulnerabilities" in (e.get("detail") or "") for e in evs), evs
+
+    # --- dashboard backend: /api/pipeline + /api/knowledge payloads + tool bridge ---
+    sys.path.insert(0, str(ROOT))
+    from vouch import stages as _stages
+    from vouch.dashboard import data as dash_data
+    old_lib_env = os.environ.get("VOUCH_LIBRARY_DB")
+    os.environ["VOUCH_LIBRARY_DB"] = str(plib)
+    try:
+        pp = dash_data.pipeline_payload(pws)
+        assert pp["initialized"] and pp["program"]["program_id"] == prog_id, pp.get("program")
+        assert pp["pipeline"]["id"] == "custom-web" and pp["validation"]["ok"]
+        assert any(m["id"] == "osint" for m in pp["stage_modules"])
+        assert pp["runs"] and pp["runs"][0]["status"] == "completed", pp["runs"]
+        assert pp["releases"] and any(a["type"] == "finding" for a in pp["artifacts"])
+        assert "cards" in pp["knowledge"] and "counts" in pp["knowledge"]
+
+        uiws = base / "dash-pipeline-ws"
+        uiws.mkdir()
+        (uiws / "scope.md").write_text("# UI pipeline\nIn scope: https://ui.example.test\n",
+                                       encoding="utf-8")
+        r = dash_data.tool_action(uiws, "pipeline.init",
+                                  {"name": "UI", "rate_rps": 1000, "budget_tokens": 5000})
+        assert r["ok"] and r["data"]["program"]["program_id"].startswith("prog_"), r
+        r = dash_data.tool_action(uiws, "pipeline.validate", {})
+        assert r["ok"] and r["data"]["validation"]["ok"], r
+        r = dash_data.tool_action(uiws, "pipeline.run", {"stage": "osint"})
+        assert r["ok"] and r["data"]["status"] == "completed", r
+        upp = dash_data.pipeline_payload(uiws)
+        assert upp["program"] and upp["runs"][0]["status"] == "completed"
+        assert upp["artifacts"] and upp["releases"]
+        uart = upp["artifacts"][0]["artifact_id"]
+        urel = upp["releases"][0]["release_id"]
+        assert dash_data.tool_action(uiws, "pipeline.artifact",
+                                     {"artifact_id": uart})["ok"]
+        assert dash_data.tool_action(uiws, "pipeline.release",
+                                     {"release_id": urel})["ok"]
+        assert dash_data.tool_action(uiws, "pipeline.scope_refresh", {})["ok"]
+        assert dash_data.tool_action(uiws, "pipeline.status", {})["ok"]
+        r = dash_data.tool_action(uiws, "pipeline.define",
+                                  {"definition": _stages.default_pipeline()})
+        assert r["ok"] and r["data"]["ok"], r
+
+        # dashboard knowledge tools + configured gateway
+        old_cmd_env = os.environ.get("VOUCH_VULNMCP_CMD")
+        os.environ["VOUCH_VULNMCP_CMD"] = mcp_env["VOUCH_VULNMCP_CMD"]
+        try:
+            assert dash_data.knowledge_payload(uiws)["configured"] is True
+            q = dash_data.tool_action(uiws, "knowledge.query", {
+                "tool": "search_vulnerabilities",
+                "params": {"product": "DashboardProduct", "target": "https://ui.example.test"}})
+            assert q["ok"] and q["data"]["ok"] and "target" in q["data"]["redacted_keys"], q
+            assert dash_data.tool_action(uiws, "knowledge.seed",
+                                         {"cwe": "CWE-79", "limit": 1})["ok"]
+            added = dash_data.tool_action(uiws, "knowledge.card_add", {
+                "title": "UI card", "category": "CWE-79", "body": "test idea"})
+            assert added["ok"] and added["data"]["card"]["status"] == "draft", added
+            cid = added["data"]["card"]["id"]
+            appr = dash_data.tool_action(uiws, "knowledge.card_status",
+                                         {"card_id": cid, "status": "active"})
+            assert appr["ok"] and appr["data"]["card"]["status"] == "active", appr
+            cards = dash_data.tool_action(uiws, "knowledge.cards",
+                                          {"status": "active"})["data"]["cards"]
+            assert any(c["id"] == cid for c in cards)
+        finally:
+            if old_cmd_env is None:
+                os.environ.pop("VOUCH_VULNMCP_CMD", None)
+            else:
+                os.environ["VOUCH_VULNMCP_CMD"] = old_cmd_env
+    finally:
+        if old_lib_env is None:
+            os.environ.pop("VOUCH_LIBRARY_DB", None)
+        else:
+            os.environ["VOUCH_LIBRARY_DB"] = old_lib_env
+
+    # --- static frontend markers for the Pipeline tab + knowledge panel ---
+    html_text = (ROOT / "vouch" / "dashboard" / "static" / "index.html").read_text(encoding="utf-8")
+    js_text = (ROOT / "vouch" / "dashboard" / "static" / "app.js").read_text(encoding="utf-8")
+    css_text = (ROOT / "vouch" / "dashboard" / "static" / "app.css").read_text(encoding="utf-8")
+    for marker in ("tab-pipeline", "btn-pipeline-init", "btn-pipeline-run", "pipeline-runs",
+                   "pipeline-pending", "pipeline-artifacts-pane", "pipeline-release-list",
+                   "knowledge-cards-pane", "btn-knowledge-seed", "btn-knowledge-query",
+                   "knowledge-result", "badge-pipeline"):
+        assert marker in html_text, f"index.html missing pipeline marker {marker}"
+    for marker in ("refreshPipeline", "renderPipeline", "pipelineInit", "pipelineDecide",
+                   "pipelineResume", "openPipelineRunModal", "openPipelineDefineModal",
+                   "showPipelineArtifact", "showPipelineRelease", "knowledgeSeed",
+                   "knowledgeCardAdd", "knowledgeCardStatus", "knowledgeQuery",
+                   "/api/pipeline", "pipeline-decide"):
+        assert marker in js_text, f"app.js missing pipeline marker {marker}"
+    for marker in (".pipeline-grid", ".pipeline-run-stages", ".pipeline-pending-item",
+                   ".knowledge-card-item", ".kv-grid"):
+        assert marker in css_text, f"app.css missing pipeline marker {marker}"
 
 
 def main() -> int:
@@ -89,6 +638,9 @@ def main() -> int:
              "--target", "https://app.example.test/api/orders/42", "--severity", "high")
         r = run(ws, lib, "finding", "status", "F-1", "confirmed", expect=2)
         assert "REFUSED" in r.stderr
+        assert "REFUSED: REFUSED:" not in r.stderr, r.stderr
+        # gate hint must reference the real CLI syntax
+        assert "vouch finding bind F-1" in r.stderr, r.stderr
         # bad quote => recorded but unverified
         bad = jrun(ws, lib, "finding", "bind", "F-1", "--file",
                    str(run_dir / "stdout.txt"), "--quote", "not-in-output")
@@ -109,6 +661,27 @@ def main() -> int:
         (run_dir / "stdout.txt").write_bytes(saved_stdout_bytes)
         v = jrun(ws, lib, "finding", "verify", "F-1")
         assert v["ok"] is True and v["proof_strength"] == "verified"
+
+        # --- verify-all: bulk re-verification of every finding's evidence ---
+        va = jrun(ws, lib, "finding", "verify-all")
+        assert va["ok"] is True and va["findings"] >= 1, va
+        assert all(r["ok"] for r in va["results"]), va
+        # tamper one file -> verify-all fails and names the finding
+        (run_dir / "stdout.txt").write_text("tampered-again", encoding="utf-8")
+        r = run(ws, lib, "finding", "verify-all", expect=1)
+        va_bad = json.loads(r.stdout)
+        assert va_bad["ok"] is False, va_bad
+        bad_res = next(x for x in va_bad["results"] if x["finding_id"] == "F-1")
+        assert bad_res["ok"] is False and any("sha256 mismatch" in i for i in bad_res["issues"]), va_bad
+        eva = jrun(ws, lib, "events", "--grep", "evidence.verify_all", "--limit", "20")
+        assert any(e["action"] == "evidence.verify_all" for e in eva)
+        (run_dir / "stdout.txt").write_bytes(saved_stdout_bytes)
+        assert jrun(ws, lib, "finding", "verify-all")["ok"] is True
+        # a workspace with no evidence at all fails loudly rather than vacuously passing
+        ews = base / "empty-ws"
+        ews.mkdir()
+        jrun(ews, lib, "init")
+        run(ews, lib, "finding", "verify-all", expect=1)
 
         # --- coverage: finding's endpoint counts as tested, other asset untested ---
         cov = jrun(ws, lib, "coverage")
@@ -870,6 +1443,12 @@ def main() -> int:
         jrun(pws, lib, "budget", "set", "packa-budget", "--tokens", "5000", "--turns", "10",
              "--reserve-pct", "15")
 
+        # digest surfaces evidence verification state; bind P-1 evidence first
+        pev = pws / "evidence" / "p1.txt"
+        pev.write_text('HTTP/1.1 200 OK\n\n{"owner":"[email]"}', encoding="utf-8")
+        pb = jrun(pws, lib, "finding", "bind", "P-1", "--file", str(pev),
+                  "--quote", '"owner":"[email]"')
+        assert pb["ok"] is True, pb
         d = _context.build_digest(pws, max_bytes=4000, log=False)
         assert d["initialized"] is True and d["truncated"] is False and d["bytes"] <= 4000, d
         assert d["text"].startswith("# VOUCH DIGEST — packa"), d["text"][:80]
@@ -879,6 +1458,9 @@ def main() -> int:
                        "## Recent events", "## Budgets", "packa-budget: 0/5000 tok",
                        "## Key paths", "scope.md", ".vouch/checkpoint.md"):
             assert marker in d["text"], (marker, d["text"])
+        # candidate finding with verified evidence: digest reports it, no drift hint
+        assert "bound row(s), 1 finding fully verified" in d["text"], d["text"]
+        assert "vouch finding verify-all" not in d["text"], d["text"]
         d_small = _context.build_digest(pws, max_bytes=300, log=False)
         assert d_small["bytes"] <= 300 and d_small["truncated"] is True, d_small
         assert "digest clipped to 300 bytes" in d_small["text"], d_small["text"]
@@ -1516,6 +2098,9 @@ def main() -> int:
                     "vouch boundary exec" in ht
                 assert len(ht) < 12000, len(ht)
                 assert (oc_dir / "security" / "helper-reference.md").is_file()
+
+        # --- modular hunting pipeline + VulnMCP knowledge gateway ---
+        test_pipeline(base)
 
     print("vouch tests: ALL PASSED")
     return 0

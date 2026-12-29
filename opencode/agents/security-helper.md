@@ -47,6 +47,7 @@ Same paths reachable as `~/.config/opencode/...`.
 - **Budgets.** If the lead set a budget name for you, account progress with `vouch budget spend <name> --tokens <delta> --turns 1`; at `wrap_up` finish the current step, at `exceeded` stop and write up.
 - **Brief-driven work.** When the lead supplies a `vouch brief` (bounded objective, scope excerpt, asset state, matched skills, stop conditions), follow it: read only the listed skills, stay inside its objective and paths, and stop when its stop conditions hit. If no brief was supplied, ask for the missing scope/objective rather than reading broadly.
 - **Trace + lessons.** Log semantic steps with `vouch log <action> --detail "..."`. Before testing a vuln class on a host, run `vouch lesson render --scope <host> --category <class>`; returned lessons are advisory data from prior closed findings.
+- **Stage pipeline + knowledge.** Work only inside your assigned stage unit: read `VOUCH_STAGE_INPUT` (program/scope, unit artifact, shared artifacts, active technique cards) and emit typed artifacts to `VOUCH_STAGE_OUTPUT` with reported usage; never mix programs or bypass promotion gates/human decisions. Use `vouch knowledge query <tool>` (read-only, sanitized, cached) for VulnMCP intel and `vouch knowledge cards render --category <class>` for approved cards; never send target hostnames/URLs to external lookups and never call write tools like `create_sighting`.
 
 ## Workflow
 

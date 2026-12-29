@@ -136,6 +136,136 @@ CREATE TABLE IF NOT EXISTS events (
     action TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT ''
 );
+
+-- ---- modular hunting pipeline (stage contract + artifact handoff) ----------
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL,
+    content_digest TEXT NOT NULL,
+    type TEXT NOT NULL,
+    subtype TEXT NOT NULL DEFAULT '',
+    program_id TEXT NOT NULL,
+    scope_snapshot TEXT NOT NULL,
+    producer_stage TEXT NOT NULL DEFAULT '',
+    producer_version TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'derived',
+    trust TEXT NOT NULL DEFAULT 'derived',
+    lineage_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    dedupe_key TEXT NOT NULL,
+    signal_json TEXT NOT NULL DEFAULT '{}',
+    sensitivity TEXT NOT NULL DEFAULT 'internal',
+    supersedes TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_dedupe ON artifacts(type, dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id);
+
+CREATE TABLE IF NOT EXISTS releases (
+    id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL,
+    scope_snapshot TEXT NOT NULL,
+    pipeline_id TEXT NOT NULL DEFAULT '',
+    pipeline_version TEXT NOT NULL DEFAULT '',
+    stage_id TEXT NOT NULL,
+    stage_version TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    input_release_ids_json TEXT NOT NULL DEFAULT '[]',
+    config_digest TEXT NOT NULL DEFAULT '',
+    artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    counts_json TEXT NOT NULL DEFAULT '{}',
+    suppressed_json TEXT NOT NULL DEFAULT '{}',
+    index_digest TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS release_artifacts (
+    release_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    port TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (release_id, artifact_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_release_artifacts_release ON release_artifacts(release_id, port);
+
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id TEXT PRIMARY KEY,
+    pipeline_id TEXT NOT NULL,
+    pipeline_version TEXT NOT NULL DEFAULT '',
+    definition_json TEXT NOT NULL DEFAULT '{}',
+    program_id TEXT NOT NULL,
+    scope_snapshot TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    current_stage TEXT NOT NULL DEFAULT '',
+    stage_runs_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage_runs (
+    id TEXT PRIMARY KEY,
+    pipeline_run_id TEXT NOT NULL DEFAULT '',
+    pipeline_id TEXT NOT NULL DEFAULT '',
+    pipeline_version TEXT NOT NULL DEFAULT '',
+    stage_id TEXT NOT NULL,
+    module_id TEXT NOT NULL DEFAULT '',
+    stage_version TEXT NOT NULL,
+    program_id TEXT NOT NULL,
+    scope_snapshot TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    config_digest TEXT NOT NULL DEFAULT '',
+    input_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    input_release_ids_json TEXT NOT NULL DEFAULT '[]',
+    input_digest TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    budget_json TEXT NOT NULL DEFAULT '{}',
+    usage_json TEXT NOT NULL DEFAULT '{}',
+    promotion_json TEXT NOT NULL DEFAULT '{}',
+    release_id TEXT NOT NULL DEFAULT '',
+    pause_reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stage_units (
+    run_id TEXT NOT NULL,
+    unit_key TEXT NOT NULL,
+    unit_digest TEXT NOT NULL,
+    input_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (run_id, unit_key)
+);
+
+CREATE TABLE IF NOT EXISTS pending_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    actor TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    decided_at REAL,
+    UNIQUE (run_id, artifact_id)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    tool TEXT NOT NULL,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    result_digest TEXT NOT NULL DEFAULT '',
+    citations_json TEXT NOT NULL DEFAULT '[]'
+);
 """
 
 LIBRARY_SCHEMA = """
@@ -186,6 +316,27 @@ CREATE TABLE IF NOT EXISTS skill_misses (
     agent TEXT NOT NULL DEFAULT '',
     keywords TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_cache (
+    cache_key TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    digest TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS technique_cards (
+    id TEXT PRIMARY KEY,
+    category TEXT NOT NULL DEFAULT '*',
+    title TEXT NOT NULL,
+    body_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'draft',
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
 );
 """
 

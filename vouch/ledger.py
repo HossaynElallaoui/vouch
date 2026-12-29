@@ -414,6 +414,37 @@ def verify_finding(con: sqlite3.Connection, workspace: Path, finding_id: str) ->
     }
 
 
+def verify_all_findings(con: sqlite3.Connection, workspace: Path, *,
+                        log_event: bool = True) -> dict:
+    """Re-verify every finding's evidence bindings against disk in one pass.
+
+    Returns per-finding ok/verified_count/issues; `ok` is True only when every
+    finding that has evidence still has at least one verified binding.
+    Set `log_event=False` for read-side callers (digest builds) to avoid
+    flooding the event trace.
+    """
+    ids = [r["finding_id"] for r in con.execute(
+        "SELECT DISTINCT finding_id FROM evidence ORDER BY finding_id").fetchall()]
+    results = []
+    for fid in ids:
+        res = verify_finding(con, workspace, fid)
+        results.append({
+            "finding_id": fid,
+            "status": res["status"],
+            "ok": res["ok"],
+            "verified_count": res["verified_count"],
+            "total": res["total"],
+            "issues": res["issues"],
+        })
+    ok = bool(results) and all(r["ok"] for r in results)
+    if log_event:
+        con.execute("INSERT INTO events(ts, actor, action, detail) VALUES (?,?,?,?)",
+                    (db.now(), "agent", "evidence.verify_all",
+                     f"findings={len(results)} ok={int(ok)} "
+                     f"issues={sum(len(r['issues']) for r in results)}"))
+    return {"ok": ok, "findings": len(results), "results": results}
+
+
 def set_finding_status(con: sqlite3.Connection, workspace: Path, finding_id: str,
                        status: str) -> dict:
     status = (status or "").strip().lower()
@@ -424,9 +455,9 @@ def set_finding_status(con: sqlite3.Connection, workspace: Path, finding_id: str
         check = verify_finding(con, workspace, finding_id)
         if not check["ok"]:
             raise db.GateError(
-                f"REFUSED: cannot mark {finding_id} '{status}' without at least one verified evidence quote "
+                f"cannot mark {finding_id} '{status}' without at least one verified evidence quote "
                 f"(proof_strength={check['proof_strength']}). Bind evidence first: "
-                f"vouch evidence bind --workspace <ws> --finding {finding_id} --file <path> --quote \"<verbatim substring>\"")
+                f"vouch finding bind {finding_id} --workspace <ws> --file <path> --quote \"<verbatim substring>\"")
     ts = db.now()
     con.execute("UPDATE findings SET status=?, updated_at=? WHERE id=?", (status, ts, finding_id))
     con.execute("INSERT INTO events(ts, actor, action, detail) VALUES (?,?,?,?)",
@@ -446,7 +477,7 @@ def add_retest(con: sqlite3.Connection, workspace: Path, finding_id: str, verdic
         if not check["ok"]:
             target = "fixed" if verdict == "fixed" else "confirmed"
             raise db.GateError(
-                f"REFUSED: cannot record retest verdict '{verdict}' that moves {finding_id} to "
+                f"cannot record retest verdict '{verdict}' that moves {finding_id} to "
                 f"'{target}' without a verified evidence quote (proof_strength="
                 f"{check['proof_strength']}). Re-bind the live evidence first.")
     ts = db.now()

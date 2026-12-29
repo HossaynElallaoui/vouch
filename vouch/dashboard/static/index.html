@@ -61,6 +61,7 @@
   <button class="tab-btn active" data-tab="control"><span class="tab-num">01</span> Control &amp; Live</button>
   <button class="tab-btn" data-tab="reports"><span class="tab-num">02</span> Reports &amp; Evidence <span class="tab-badge" id="badge-reports">0</span></button>
   <button class="tab-btn" data-tab="workspace"><span class="tab-num">03</span> Workspace &amp; Tools</button>
+  <button class="tab-btn" data-tab="pipeline"><span class="tab-num">04</span> Pipeline <span class="tab-badge" id="badge-pipeline">–</span></button>
 </nav>
 
 <div id="no-workspace" class="banner" hidden>
@@ -376,6 +377,124 @@
       <div class="card prompt-card">
         <div class="card-head"><h3>Prompt telemetry</h3><span class="hint">context composition</span></div>
         <div id="prompt-stats" class="prompt-stats"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== PIPELINE ============================== -->
+  <section id="tab-pipeline" class="tab-panel">
+    <div id="pipeline-banner" class="banner" hidden>
+      <strong>Pipeline program is not initialized for this workspace.</strong>
+      <span class="muted" id="pipeline-banner-hint">Pin the program identity + scope snapshot to start isolated OSINT → INTEL → DAST → PENTEST stages.</span>
+    </div>
+    <div class="pipeline-grid">
+      <div class="card pipeline-program-card">
+        <div class="card-head"><h3>Pipeline program</h3><span class="hint" id="pipeline-program-hint">—</span></div>
+        <div id="pipeline-program-info" class="kv-grid"></div>
+        <div class="pipeline-form" id="pipeline-init-form">
+          <div class="form-grid2">
+            <label class="field"><span>Name</span><input id="pipeline-init-name" placeholder="Program name"></label>
+            <label class="field"><span>Rate limit (req/s)</span><input id="pipeline-init-rate" type="number" min="0" step="0.5" value="5"></label>
+            <label class="field"><span>Budget tokens</span><input id="pipeline-init-tokens" type="number" min="0" step="1000" value="300000"></label>
+            <label class="field"><span>Budget calls</span><input id="pipeline-init-calls" type="number" min="0" value="100"></label>
+            <label class="field"><span>Wall seconds</span><input id="pipeline-init-wall" type="number" min="0" value="3600"></label>
+            <label class="field"><span>Concurrency</span><input id="pipeline-init-concurrency" type="number" min="1" value="2"></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" id="btn-pipeline-init" type="button">Initialize pipeline</button>
+            <button class="btn btn-ghost btn-sm" id="btn-pipeline-scope-refresh" type="button" title="Re-pin scope.md after an authorized scope change">Refresh scope snapshot</button>
+          </div>
+        </div>
+        <div class="btn-row pipeline-actions">
+          <button class="btn btn-primary btn-sm" id="btn-pipeline-run" type="button">▶ Run pipeline</button>
+          <button class="btn btn-ghost btn-sm" id="btn-pipeline-refresh" type="button">⟳ Refresh</button>
+          <button class="btn btn-ghost btn-sm" id="btn-pipeline-validate" type="button">Validate</button>
+          <button class="btn btn-ghost btn-sm" id="btn-pipeline-define" type="button">Edit definition JSON</button>
+        </div>
+        <pre id="pipeline-result" class="tool-result" hidden></pre>
+      </div>
+
+      <div class="card pipeline-def-card">
+        <div class="card-head"><h3>Stages &amp; wiring</h3><span class="hint" id="pipeline-def-hint">—</span></div>
+        <div id="pipeline-stages" class="pipeline-stages"></div>
+        <div class="eyebrow" style="margin-top:12px">STAGE MODULE REGISTRY</div>
+        <div id="pipeline-modules" class="pipeline-modules"></div>
+      </div>
+
+      <div class="card pipeline-runs-card">
+        <div class="card-head"><h3>Pipeline runs</h3><span class="hint" id="pipeline-runs-hint">—</span></div>
+        <div id="pipeline-runs" class="pipeline-runs"></div>
+      </div>
+
+      <div class="card pipeline-pending-card">
+        <div class="card-head"><h3>Human decisions</h3><span class="hint" id="pipeline-pending-hint">—</span></div>
+        <div id="pipeline-pending" class="pipeline-pending"></div>
+      </div>
+
+      <div class="card pipeline-artifacts-card">
+        <div class="card-head"><h3>Artifacts &amp; releases</h3><span class="hint" id="pipeline-artifacts-hint">—</span></div>
+        <div class="pipeline-pane-head">
+          <div class="seg small" id="pipeline-artifact-seg">
+            <button class="seg-btn active" type="button" data-pane="artifacts">Artifacts</button>
+            <button class="seg-btn" type="button" data-pane="releases">Releases</button>
+          </div>
+          <select id="pipeline-artifact-filter" class="pipeline-filter">
+            <option value="">all types</option>
+          </select>
+        </div>
+        <div id="pipeline-artifacts-pane" class="pipeline-pane">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Type</th><th>Trust</th><th>Dedupe / payload</th><th>Producer</th><th>When</th></tr></thead>
+              <tbody id="pipeline-artifact-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div id="pipeline-releases-pane" class="pipeline-pane" hidden>
+          <div id="pipeline-release-list" class="pipeline-releases"></div>
+        </div>
+      </div>
+
+      <div class="card knowledge-card">
+        <div class="card-head"><h3>VulnMCP knowledge</h3><span class="hint" id="knowledge-hint">—</span></div>
+        <div class="seg small" id="knowledge-seg">
+          <button class="seg-btn active" type="button" data-pane="cards">Technique cards</button>
+          <button class="seg-btn" type="button" data-pane="query">Query</button>
+        </div>
+        <div id="knowledge-cards-pane" class="pipeline-pane">
+          <div class="inline-form knowledge-form">
+            <input id="knowledge-cwe" placeholder="CWE-89">
+            <input id="knowledge-limit" type="number" min="1" max="20" value="3" style="max-width:80px">
+            <button class="btn btn-ghost btn-sm" id="btn-knowledge-seed" type="button">Seed drafts</button>
+          </div>
+          <div class="knowledge-add-grid">
+            <input id="knowledge-card-title" placeholder="Card title (technique)">
+            <input id="knowledge-card-category" placeholder="category (CWE-89 or *)">
+            <input id="knowledge-card-body" placeholder="Notes / test ideas / caveats">
+            <button class="btn btn-primary btn-sm" id="btn-knowledge-card-add" type="button">Add card</button>
+          </div>
+          <div id="knowledge-cards" class="knowledge-cards"></div>
+        </div>
+        <div id="knowledge-query-pane" class="pipeline-pane" hidden>
+          <label class="field"><span>Read-only VulnMCP tool</span><input id="knowledge-tool" value="search_vulnerabilities" list="knowledge-tools-list"></label>
+          <datalist id="knowledge-tools-list">
+            <option value="search_vulnerabilities"></option>
+            <option value="get_vulnerability"></option>
+            <option value="get_recent_vulnerabilities_by_cwe"></option>
+            <option value="list_kev_entries"></option>
+            <option value="search_comments"></option>
+            <option value="search_bundles"></option>
+            <option value="get_most_sighted_vulnerabilities"></option>
+            <option value="guess_cpes"></option>
+            <option value="classify_cwe"></option>
+            <option value="classify_attack_techniques"></option>
+            <option value="classify_severity"></option>
+          </datalist>
+          <label class="field"><span>Params (JSON — program identifiers are stripped)</span><textarea id="knowledge-params" rows="3">{"cwe":"CWE-89","per_page":3}</textarea></label>
+          <button class="btn btn-primary btn-sm" id="btn-knowledge-query" type="button">Run query</button>
+          <pre id="knowledge-result" class="tool-result" hidden></pre>
+          <p class="fine">Read-only allowlist only (write actions like create_sighting are refused). Results are cached with a TTL and cited.</p>
+        </div>
       </div>
     </div>
   </section>

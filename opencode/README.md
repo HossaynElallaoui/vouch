@@ -16,7 +16,7 @@ Rifteo contexts/skills and helper scripts.
 | `external/rifteo-skills/` | Clone of [Rifteo/skills](https://github.com/Rifteo/skills) (39 extra skills). |
 | `external/rifteo-contexts/` | Clone of [Rifteo/contexts](https://github.com/Rifteo/contexts) (5 engagement contexts: web app, AD, cloud, code audit, Burp MCP). |
 | `security/` | `skill-index.md` + `context-index.md` (grep-able indexes), `helper-reference.md` (WSL/Caido/free-intel details), `rebuild-index.py`, `update.ps1`, `update-all.ps1`, `new-engagement.ps1`. |
-| `models.md` / `models.json` | Current model inventory generated from the local `opencode.jsonc` **without API keys**: configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI) and their 140 models, the 9 built-in `opencode/*` models, agent model tiering and Pack A policy. |
+| `models.md` / `models.json` | Current model inventory generated from the local `opencode.jsonc` and the live `opencode models` catalog **without API keys**: configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI, ExosAI GLM 5.3 Flash Abliterated Free, Sybil) and their 212 models, the full live model picker catalog (657 models, 39 free — built-in `opencode/*`, OpenRouter, ExosAI, ExosAI GLM 5.3, TokenRouter), agent model tiering and Pack A policy. Refresh with `python tools\gen_models.py` from the repo root. |
 
 Paths inside the copied agents/indexes use `%USERPROFILE%` instead of a machine-specific
 user name. The third-party `external/` trees keep their own licenses.
@@ -51,6 +51,11 @@ Copy-Item .\opencode\AGENTS.md "$env:USERPROFILE\.config\opencode\AGENTS.md" -Fo
 ```
 
 Then:
+
+- `vouch pipeline init --workspace <program>` — pin the program identity + scope snapshot and
+  install `.vouch/pipeline/pipeline.json` (the `new-engagement.ps1` script runs this for you after
+  `vouch init` when `scope.md` is filled). See the root README for the stage/artifact contract and
+  VulnMCP knowledge gateway (`VOUCH_VULNMCP_CMD`).
 
 - `python ~/.config/opencode/security/rebuild-index.py` — rebuild `skill-index.md` and
   `context-index.md` after the config is in place (absolute paths are generated from

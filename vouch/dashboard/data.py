@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from vouch import db, ledger, lessons, telemetry
+from vouch import artifacts, db, knowledge, ledger, lessons, pipeline, stages, telemetry
 
 VOUCH_ROOT = Path(__file__).resolve().parents[2]
 VOUCH_ENTRY = VOUCH_ROOT / "vouch.py"
@@ -458,6 +458,391 @@ def full_summary(ws: Path) -> dict:
     return out
 
 
+# ---- pipeline + knowledge payloads --------------------------------------
+
+def _module_summary(man: dict) -> dict:
+    meta = man.get("metadata") or {}
+    ex = man.get("execution") or {}
+    return {
+        "id": meta.get("id", ""),
+        "version": meta.get("version", ""),
+        "title": meta.get("title", ""),
+        "category": meta.get("category", ""),
+        "inputs": man.get("inputs") or [],
+        "outputs": man.get("outputs") or [],
+        "adapter": ex.get("adapter", ""),
+        "unit_source": ex.get("unit_source", ""),
+        "budget": (man.get("ai") or {}).get("budget") or {},
+        "ai_plane": (man.get("ai") or {}).get("plane", ""),
+        "knowledge_access": man.get("knowledge_access") or {},
+        "promotion": man.get("promotion") or {},
+    }
+
+
+def knowledge_payload(ws: Path, *, con=None) -> dict:
+    ws = Path(ws)
+    own_con = False
+    if con is None:
+        if db.workspace_db_path(ws).is_file():
+            con = db.connect_workspace(ws)
+            own_con = True
+    cards: list[dict] = []
+    counts = {"draft": 0, "active": 0, "retired": 0}
+    cache_entries = 0
+    active_text = ""
+    try:
+        lib = db.connect_library()
+        try:
+            cards = knowledge.list_cards(lib)
+            for c in cards:
+                st = c.get("status") or "draft"
+                counts[st] = counts.get(st, 0) + 1
+            row = lib.execute("SELECT COUNT(*) AS c FROM knowledge_cache").fetchone()
+            cache_entries = int(row["c"]) if row else 0
+            active_text = knowledge.render_cards(lib, max_chars=1200)
+        finally:
+            lib.close()
+    except Exception:
+        pass
+    queries: list[dict] = []
+    configured = bool(os.environ.get("VOUCH_VULNMCP_CMD"))
+    profile = None
+    if con is not None:
+        try:
+            profile = artifacts.get_program(con).get("profile")
+            configured = bool(knowledge.resolve_command(None, profile))
+        except Exception:
+            profile = None
+        try:
+            queries = [dict(r) for r in con.execute(
+                "SELECT * FROM knowledge_queries ORDER BY id DESC LIMIT 20").fetchall()]
+            for q in queries:
+                q["params"] = _safe_json(q.pop("params_json", "{}"), {})
+                q["citations"] = _safe_json(q.pop("citations_json", "[]"), [])
+        except Exception:
+            queries = []
+    if own_con and con is not None:
+        con.close()
+    return {
+        "workspace": str(ws),
+        "configured": configured,
+        "env_var": "VOUCH_VULNMCP_CMD",
+        "cards": cards,
+        "counts": counts,
+        "cache_entries": cache_entries,
+        "active_text": active_text,
+        "queries": queries,
+    }
+
+
+def _safe_json(text, default):
+    try:
+        return json.loads(text) if text else default
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def pipeline_payload(ws: Path) -> dict:
+    ws = Path(ws)
+    initialized = db.workspace_db_path(ws).is_file()
+    reg_error = ""
+    try:
+        registry = stages.load_registry(ws)
+    except Exception as exc:
+        reg_error = str(exc)
+        registry = stages.builtin_registry()
+    modules = [_module_summary(man) for _, man in sorted(registry.items())]
+    pfile = pipeline.pipeline_def_path(ws)
+    definition = None
+    definition_error = ""
+    validation = None
+    try:
+        if pfile.is_file():
+            definition = _safe_json(pfile.read_text(encoding="utf-8", errors="replace"), None)
+            if definition is None:
+                raise db.VouchError("installed pipeline.json is not valid JSON")
+        else:
+            definition = stages.default_pipeline()
+        validation = stages.validate_pipeline(definition, registry)
+    except Exception as exc:
+        definition_error = str(exc)
+    out = {
+        "workspace": str(ws),
+        "initialized": initialized,
+        "scope_present": (ws / "scope.md").is_file(),
+        "scope_snapshot": artifacts.scope_snapshot(ws),
+        "program": None,
+        "scope_drift": False,
+        "pipeline_file": str(pfile),
+        "pipeline": definition,
+        "definition_error": definition_error,
+        "validation": validation,
+        "registry_error": reg_error,
+        "stage_modules": modules,
+        "runs": [],
+        "releases": [],
+        "artifacts": [],
+        "artifact_counts": {},
+        "pending_decisions": [],
+        "events": [],
+        "knowledge": knowledge_payload(ws),
+    }
+    if not initialized:
+        return out
+    con = db.connect_workspace(ws)
+    try:
+        try:
+            prog = artifacts.get_program(con)
+            out["program"] = prog
+            pinned = prog.get("scope_snapshot") or ""
+            if pinned and (ws / "scope.md").is_file():
+                out["scope_drift"] = artifacts.scope_snapshot(ws) != pinned
+        except db.VouchError:
+            out["program"] = None
+        try:
+            overview = pipeline.pipeline_summary(con)
+            out["artifact_counts"] = overview.get("artifact_counts") or {}
+            out["releases"] = overview.get("releases") or []
+            runs = []
+            for r in (overview.get("pipeline_runs") or [])[:10]:
+                try:
+                    detail = pipeline.pipeline_summary(con, r["id"])
+                    runs.append(detail)
+                    for pend in detail.get("pending_decisions") or []:
+                        if pend.get("status") == "pending":
+                            out["pending_decisions"].append({**pend,
+                                                             "pipeline_run_id": detail["id"]})
+                except db.VouchError:
+                    runs.append(r)
+            out["runs"] = runs
+        except Exception as exc:
+            out["pipeline_error"] = str(exc)
+        try:
+            out["artifacts"] = artifacts.recent_artifacts(con, limit=150)
+        except Exception:
+            out["artifacts"] = []
+        try:
+            out["events"] = [dict(r) for r in con.execute(
+                "SELECT * FROM events WHERE action LIKE 'pipeline.%' OR action LIKE 'artifact.%' "
+                "OR action LIKE 'knowledge.%' ORDER BY id DESC LIMIT 20").fetchall()]
+        except Exception:
+            out["events"] = []
+    finally:
+        con.close()
+    out["knowledge"] = knowledge_payload(ws)
+    return out
+
+
+def _wrapped_call(fn) -> dict:
+    try:
+        data = fn()
+        ok = data.get("ok", True) if isinstance(data, dict) else True
+        return {"ok": bool(ok), "code": 0 if ok else 1, "data": data, "stderr": ""}
+    except db.GateError as exc:
+        return {"ok": False, "code": 2, "data": None, "stderr": f"REFUSED: {exc}"}
+    except db.VouchError as exc:
+        return {"ok": False, "code": 1, "data": None, "stderr": str(exc)}
+
+
+def _parse_obj_arg(value, what: str) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            obj = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ApiError(f"{what} is not valid JSON: {exc}")
+        if isinstance(obj, dict):
+            return obj
+        raise ApiError(f"{what} must be a JSON object")
+    return {}
+
+
+def _pipeline_tool(ws: Path, tool: str, args: dict):
+    if tool == "pipeline.init":
+        profile: dict = {}
+        rl: dict = {}
+        if args.get("rate_rps") not in (None, ""):
+            rl["requests_per_second"] = float(args["rate_rps"])
+        if args.get("concurrency") not in (None, ""):
+            rl["concurrency"] = int(args["concurrency"])
+        if rl:
+            profile["rate_limit"] = rl
+        budget = {}
+        for key in ("tokens", "calls", "wall_seconds"):
+            val = args.get(f"budget_{key}")
+            if val not in (None, ""):
+                budget[key] = int(val)
+        if budget:
+            profile["budget"] = budget
+        return pipeline.init_pipeline(ws, name=(args.get("name") or None),
+                                      profile=profile or None,
+                                      template=(args.get("template") or None))
+    if tool == "pipeline.scope_refresh":
+        con = db.connect_workspace(ws)
+        try:
+            with con:
+                res = artifacts.refresh_scope(con, ws)
+            return {"ok": True, **res}
+        finally:
+            con.close()
+    if tool == "pipeline.validate":
+        reg = stages.load_registry(ws)
+        if args.get("definition") is not None:
+            defn = _parse_obj_arg(args.get("definition"), "definition")
+        else:
+            defn = pipeline.load_pipeline_def(ws, reg)
+        return {"ok": True, "validation": stages.validate_pipeline(defn, reg)}
+    if tool == "pipeline.define":
+        defn = _parse_obj_arg(args.get("definition"), "definition")
+        return pipeline.save_pipeline_def(ws, defn)
+    if tool == "pipeline.run":
+        cfg = args.get("config")
+        if isinstance(cfg, str) and cfg.strip():
+            cfg = _parse_obj_arg(cfg, "config")
+        elif cfg is not None and not isinstance(cfg, dict):
+            cfg = None
+        inputs = args.get("input_release")
+        if isinstance(inputs, str):
+            inputs = [x.strip() for x in inputs.splitlines() if x.strip()]
+        elif not isinstance(inputs, list):
+            inputs = []
+        overrides = {}
+        for key in ("tokens", "calls", "wall_seconds"):
+            val = args.get(f"budget_{key}")
+            if val not in (None, ""):
+                overrides[key] = int(val)
+        max_units = args.get("max_units")
+        max_units = int(max_units) if max_units not in (None, "") else None
+        return pipeline.run_pipeline(
+            ws, pipeline_id=(args.get("pipeline") or None),
+            only_stage=(args.get("stage") or None), input_release_ids=inputs,
+            config_override=cfg if isinstance(cfg, dict) else None,
+            max_units=max_units, budget_overrides=overrides or None)
+    if tool == "pipeline.resume":
+        prid = str(args.get("pipeline_run_id") or "").strip()
+        if not prid:
+            raise ApiError("pipeline_run_id is required")
+        overrides = {}
+        for key in ("tokens", "calls", "wall_seconds"):
+            val = args.get(f"budget_{key}")
+            if val not in (None, ""):
+                overrides[key] = int(val)
+        max_units = args.get("max_units")
+        max_units = int(max_units) if max_units not in (None, "") else None
+        return pipeline.run_pipeline(ws, resume_pipeline_id=prid, max_units=max_units,
+                                     budget_overrides=overrides or None)
+    if tool == "pipeline.decide":
+        run_id = str(args.get("run_id") or "").strip()
+        artifact_id = str(args.get("artifact_id") or "").strip()
+        decision = str(args.get("decision") or "").strip()
+        if not run_id or not artifact_id or decision not in ("approve", "reject"):
+            raise ApiError("run_id, artifact_id and decision (approve|reject) are required")
+        return pipeline.decide(ws, run_id, artifact_id, decision,
+                               actor=str(args.get("actor") or "operator"),
+                               note=str(args.get("note") or ""))
+    if tool == "pipeline.release":
+        rid = str(args.get("release_id") or "").strip()
+        if not rid:
+            raise ApiError("release_id is required")
+        con = db.connect_workspace(ws)
+        try:
+            return artifacts.get_release(con, rid, include_artifacts=True)
+        finally:
+            con.close()
+    if tool == "pipeline.artifact":
+        aid = str(args.get("artifact_id") or "").strip()
+        if not aid:
+            raise ApiError("artifact_id is required")
+        con = db.connect_workspace(ws)
+        try:
+            return artifacts.get_artifact(con, aid)
+        finally:
+            con.close()
+    if tool == "pipeline.status":
+        prid = str(args.get("pipeline_run_id") or "").strip() or None
+        con = db.connect_workspace(ws)
+        try:
+            return pipeline.pipeline_summary(con, prid)
+        finally:
+            con.close()
+    raise ApiError(f"unknown tool: {tool}")
+
+
+def _knowledge_tool(ws: Path, tool: str, args: dict):
+    if tool == "knowledge.query":
+        name = str(args.get("tool") or "").strip()
+        if not name:
+            raise ApiError("tool name is required")
+        params = args.get("params")
+        if isinstance(params, str):
+            params = _parse_obj_arg(params, "params")
+        elif params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            raise ApiError("params must be an object or JSON string")
+        con = db.connect_workspace(ws)
+        try:
+            return knowledge.gateway_call(name, params, con=con)
+        finally:
+            con.close()
+    if tool == "knowledge.cards":
+        lib = db.connect_library()
+        try:
+            cards = knowledge.list_cards(lib, status=(args.get("status") or None),
+                                         category=(args.get("category") or None))
+            return {"cards": cards}
+        finally:
+            lib.close()
+    if tool == "knowledge.seed":
+        cwe = str(args.get("cwe") or "").strip()
+        if not cwe:
+            raise ApiError("cwe is required (e.g. CWE-89)")
+        limit = int(args.get("limit") or 3)
+        lib = db.connect_library()
+        con = db.connect_workspace(ws)
+        try:
+            return knowledge.seed_cards_from_intel(lib, cwe=cwe, limit=limit, con=con)
+        finally:
+            con.close()
+            lib.close()
+    if tool == "knowledge.card_add":
+        title = str(args.get("title") or "").strip()
+        if not title:
+            raise ApiError("card title is required")
+        body = args.get("body")
+        if isinstance(body, str) and body.strip():
+            try:
+                parsed = json.loads(body)
+                body = parsed if isinstance(parsed, (dict, str)) else {"notes": body}
+            except json.JSONDecodeError:
+                body = {"notes": body}
+        sources = args.get("sources") or args.get("source") or []
+        if isinstance(sources, str):
+            sources = [x.strip() for x in sources.splitlines() if x.strip()]
+        lib = db.connect_library()
+        try:
+            card = knowledge.add_card(lib, title=title,
+                                      category=str(args.get("category") or "*"),
+                                      body=body, sources=sources,
+                                      status=str(args.get("status") or "draft"))
+            return {"ok": True, "card": card}
+        finally:
+            lib.close()
+    if tool == "knowledge.card_status":
+        card_id = str(args.get("card_id") or "").strip()
+        status = str(args.get("status") or "").strip().lower()
+        if not card_id or status not in knowledge.CARD_STATUSES:
+            raise ApiError("card_id and status (draft|active|retired) are required")
+        lib = db.connect_library()
+        try:
+            card = knowledge.set_card_status(lib, card_id, status)
+            return {"ok": True, "card": card}
+        finally:
+            lib.close()
+    raise ApiError(f"unknown tool: {tool}")
+
+
 # ---- vouch CLI bridge ---------------------------------------------------
 
 def run_vouch(ws: Path, args: list[str], timeout: float = 180.0) -> dict:
@@ -581,6 +966,10 @@ def tool_action(ws: Path, tool: str, args: dict) -> dict:
                               str(args.get("source") or "dashboard"), "--",
                               "powershell", "-NoProfile", "-Command", command],
                          timeout=float(args.get("timeout") or 300))
+    if tool.startswith("pipeline."):
+        return _wrapped_call(lambda: _pipeline_tool(ws, tool, args))
+    if tool.startswith("knowledge."):
+        return _wrapped_call(lambda: _knowledge_tool(ws, tool, args))
     raise ApiError(f"unknown tool: {tool}")
 
 

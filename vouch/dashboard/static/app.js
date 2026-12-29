@@ -56,6 +56,10 @@
     subagentView: "active",
     oldWorkers: {},
     subagentSig: "",
+    pipeline: null,
+    pipelineArtifactPane: "artifacts",
+    pipelineArtifactFilter: "",
+    knowledgePane: "cards",
   };
 
   // ---- small utilities ---------------------------------------------------
@@ -242,7 +246,7 @@
 
   // ---- tabs --------------------------------------------------------------
   function switchTab(tab) {
-    if (!["control", "reports", "workspace"].includes(tab)) tab = "control";
+    if (!["control", "reports", "workspace", "pipeline"].includes(tab)) tab = "control";
     state.tab = tab;
     localStorage.setItem("vouch.tab", tab);
     $$(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
@@ -254,6 +258,7 @@
       refreshRuns().catch(() => {});
       setSubagentView(state.subagentView);
     }
+    if (tab === "pipeline" && state.workspace) refreshPipeline().catch(() => {});
   }
 
   // ---- health / agents / models -----------------------------------------
@@ -333,6 +338,7 @@
   function showNoWorkspace() {
     state.workspace = null; state.summary = null; state.reports = null; state.runs = [];
     state.oldWorkers = {};
+    state.pipeline = null;
     resetToIdle();
     $("#no-workspace").hidden = false;
     renderWorkspaceSelect();
@@ -340,6 +346,7 @@
     renderReportsList();
     renderRunHistory();
     renderSubagents();
+    renderPipeline();
     updateRunButtons(null);
     populateBindSelects();
   }
@@ -408,15 +415,17 @@
   async function loadWorkspaceData() {
     const requested = state.workspace;
     if (!requested) return;
-    const [summary, reports, runs] = await Promise.all([
+    const [summary, reports, runs, pipelineData] = await Promise.all([
       api(`/api/summary?${wsParam()}`),
       api(`/api/reports?${wsParam()}`),
       api(`/api/runs?${wsParam()}`),
+      api(`/api/pipeline?${wsParam()}`).catch(() => null),
     ]);
     if (state.workspace !== requested) return;
     state.summary = summary;
     state.reports = reports;
     state.runs = runs.runs || [];
+    state.pipeline = pipelineData;
     state.oldWorkers = {};
     state.lessonMode = (summary.lessons && summary.lessons.mode) || "off";
     // keep select labels in sync with server-side initialized flag
@@ -426,6 +435,7 @@
     renderReportsList();
     renderRunHistory();
     renderSubagents();
+    renderPipeline();
     populateBindSelects();
     const live = state.runs.find(r => r.live === true && ["starting", "running", "stopping"].includes(r.status));
     if (live && state.activeRunId !== live.id) attachRun(live.id);
@@ -473,7 +483,8 @@
     loadMcp(true).catch(() => {});
     if (!state.workspace) { await loadWorkspaces(); return; }
     try {
-      await Promise.all([refreshSummary(), refreshReports(), refreshRuns()]);
+      await Promise.all([refreshSummary(), refreshReports(), refreshRuns(),
+        refreshPipeline().catch(() => {})]);
       renderChooser();
     } catch (e) { toast("Refresh failed: " + e.message, "error"); }
   }
@@ -2588,6 +2599,504 @@
     $$(".tool-pane").forEach(p => { p.hidden = p.dataset.tool !== tool; });
   }
 
+  // ---- pipeline + knowledge ------------------------------------------------
+  const PIPELINE_PILL = { completed: "pill-green", completed_with_gaps: "pill-amber", paused: "pill-amber", awaiting_human: "pill-purple", running: "pill-cyan", failed: "pill-red", not_started: "pill-muted" };
+  function pipelinePill(status) {
+    return `<span class="pill ${PIPELINE_PILL[status] || "pill-muted"}">${esc(status || "?")}</span>`;
+  }
+  function trustPill(trust) {
+    if (trust === "observed" || trust === "human_confirmed") return "pill-green";
+    if (trust === "derived") return "pill-cyan";
+    if (trust === "inferred") return "pill-amber";
+    return "pill-muted";
+  }
+  function shortId(id, n = 12) {
+    const s = String(id || "");
+    return s.length > n ? s.slice(0, n) + "…" : s;
+  }
+  function artifactSummaryText(a) {
+    const pl = (a && a.payload) || {};
+    const val = pl.value || pl.target || pl.summary || pl.title || pl.class || pl.cve ||
+      pl.vulnerability_id || pl.unit_key || (pl.tool ? `${pl.tool}` : "") ||
+      (pl.stage_id ? `${pl.stage_id}:${pl.status || ""}` : "");
+    const txt = (typeof val === "string" && val) ? val : (a && a.dedupe_key) || "";
+    return txt.length > 110 ? txt.slice(0, 107) + "…" : txt;
+  }
+
+  async function refreshPipeline() {
+    if (!state.workspace) { state.pipeline = null; renderPipeline(); return; }
+    const requested = state.workspace;
+    const data = await api(`/api/pipeline?${wsParam()}`);
+    if (state.workspace !== requested) return;
+    state.pipeline = data;
+    renderPipeline();
+  }
+
+  function renderPipeline() {
+    const badge = $("#badge-pipeline");
+    const p = state.pipeline;
+    const setHtml = (sel, html) => { const el = $(sel); if (el) el.innerHTML = html; };
+    const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
+    if (!p) {
+      if (badge) { badge.textContent = "–"; badge.title = "Pipeline status"; }
+      $("#pipeline-banner").hidden = true;
+      setHtml("#pipeline-program-info", `<div class="pipeline-empty">Select or create a workspace to view its isolated pipeline program.</div>`);
+      setHtml("#pipeline-stages", `<div class="pipeline-empty">No workspace selected.</div>`);
+      setHtml("#pipeline-modules", "");
+      setHtml("#pipeline-runs", `<div class="pipeline-empty">No workspace selected.</div>`);
+      setHtml("#pipeline-pending", `<div class="pipeline-empty">No workspace selected.</div>`);
+      setHtml("#pipeline-artifact-tbody", `<tr><td colspan="5"><div class="empty-state">No workspace selected.</div></td></tr>`);
+      setHtml("#pipeline-release-list", `<div class="pipeline-empty">No workspace selected.</div>`);
+      setHtml("#knowledge-cards", `<div class="pipeline-empty">No workspace selected.</div>`);
+      setText("#pipeline-program-hint", "—");
+      setText("#pipeline-def-hint", "—");
+      setText("#pipeline-runs-hint", "—");
+      setText("#pipeline-pending-hint", "—");
+      setText("#pipeline-artifacts-hint", "—");
+      setText("#knowledge-hint", "—");
+      return;
+    }
+    const pending = p.pending_decisions || [];
+    if (badge) {
+      badge.textContent = pending.length ? String(pending.length) : String((p.runs || []).length);
+      badge.title = pending.length ? `${pending.length} pending human decision(s)` : `${(p.runs || []).length} pipeline run(s)`;
+    }
+    const program = p.program;
+    const banner = $("#pipeline-banner");
+    if (banner) {
+      banner.hidden = !!program;
+      const hint = $("#pipeline-banner-hint");
+      if (hint) {
+        hint.textContent = p.scope_present
+          ? "Pin the program identity + scope snapshot to start isolated OSINT → INTEL → DAST → PENTEST stages."
+          : "scope.md is missing — record authorization/scope in scope.md first, then initialize the pipeline program.";
+      }
+    }
+    const form = $("#pipeline-init-form");
+    if (form) form.hidden = !!program;
+    const nameInput = $("#pipeline-init-name");
+    if (nameInput && !nameInput.value) nameInput.value = (state.summary && state.summary.name) || "";
+    setText("#pipeline-program-hint", p.definition_error
+      ? "definition error"
+      : (p.initialized ? (p.scope_drift ? "scope drift — refresh scope" : "workspace ready") : "not initialized"));
+
+    const cells = [];
+    if (program) {
+      cells.push({ label: "Program id", value: program.program_id });
+      cells.push({ label: "Name", value: program.name || "—" });
+      cells.push({ label: "Scope snapshot", value: shortId(program.scope_snapshot, 22) });
+      cells.push({ label: "Scope drift", value: p.scope_drift ? "DRIFT — refresh scope" : (p.scope_present ? "in sync" : "scope.md missing"),
+        warn: !!p.scope_drift || !p.scope_present });
+    } else {
+      cells.push({ label: "Program id", value: "not initialized", warn: true });
+      cells.push({ label: "Scope snapshot", value: p.scope_present ? shortId(p.scope_snapshot, 22) : "scope.md missing", warn: !p.scope_present });
+      cells.push({ label: "Scope drift", value: "—" });
+      cells.push({ label: "Initialize", value: "pin program + scope" });
+    }
+    const counts = p.artifact_counts || {};
+    const totalArts = Object.values(counts).reduce((a, b) => a + (Number(b) || 0), 0);
+    cells.push({ label: "Pipeline", value: p.pipeline ? `${p.pipeline.id || "?"} v${p.pipeline.version || "1"} · ${(p.pipeline.stages || []).length} stages` : "—" });
+    cells.push({ label: "Runs / releases", value: `${(p.runs || []).length} / ${(p.releases || []).length}` });
+    cells.push({ label: "Artifacts", value: String(totalArts) });
+    cells.push({ label: "Knowledge cards", value: `${((p.knowledge || {}).counts || {}).active || 0} active / ${(((p.knowledge || {}).cards) || []).length} total` });
+    setHtml("#pipeline-program-info", cells.map(c => `<div class="kv-cell ${c.warn ? "warn" : ""}"><span>${esc(c.value)}</span><label>${esc(c.label)}</label></div>`).join(""));
+
+    // stages + module registry
+    const defStages = (p.pipeline && p.pipeline.stages) || [];
+    setText("#pipeline-def-hint", p.definition_error ? "invalid definition" : `${defStages.length} stage(s) · ${(p.stage_modules || []).length} modules`);
+    if (p.definition_error) {
+      setHtml("#pipeline-stages", `<div class="pipeline-empty">Definition error: ${esc(p.definition_error)}</div>`);
+    } else if (!defStages.length) {
+      setHtml("#pipeline-stages", `<div class="pipeline-empty">No stages in pipeline definition.</div>`);
+    } else {
+      setHtml("#pipeline-stages", defStages.map((st, idx) => {
+        const mod = (p.stage_modules || []).find(m => m.id === st.module);
+        const wires = Object.entries(st.inputs || {}).map(([port, raw]) => {
+          const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+          return `${port} ← ${arr.map(w => `${w.from}.${w.port}`).join(", ") || "—"}`;
+        }).join(" · ") || "no wired inputs (scope-driven)";
+        const outs = mod ? (mod.outputs || []).map(o => o.port).join(", ") : "";
+        return `<div class="pipeline-stage-row">
+          <div class="pipeline-stage-head"><span class="pill pill-cyan">${idx + 1}</span><span class="pipeline-stage-name">${esc(st.id)}</span><span class="pill pill-muted">${esc(st.module)}@${esc(st.version || (mod && mod.version) || "?")}</span>${mod && mod.adapter ? `<span class="pill pill-muted">${esc(mod.adapter)}</span>` : ""}${mod && mod.unit_source ? `<span class="pill pill-muted">units: ${esc(mod.unit_source)}</span>` : ""}</div>
+          <div class="pipeline-stage-wire">inputs: ${esc(wires)}${outs ? ` · outputs: ${esc(outs)}` : ""}</div>
+        </div>`;
+      }).join(""));
+    }
+    const mods = p.stage_modules || [];
+    setHtml("#pipeline-modules", mods.map(m => {
+      const b = m.budget || {};
+      const ins = (m.inputs || []).map(i => `${i.port}[${(i.accepts || []).join("|")}]${i.required === false ? "?" : ""}`).join(", ") || "none";
+      const outs = (m.outputs || []).map(o => o.port).join(", ") || "none";
+      return `<div class="pipeline-module"><div class="pipeline-module-head"><span class="pipeline-module-name mono">${esc(m.id)}@${esc(m.version)}</span><span class="hint">${esc(m.title || "")}</span></div><div class="pipeline-module-meta">adapter ${esc(m.adapter || "?")} · units ${esc(m.unit_source || "?")} · ${esc(m.category || "stage")} · ai ${esc(m.ai_plane || "none")} · budget ${esc(b.tokens || 0)} tok / ${esc(b.calls || 0)} calls / ${esc(b.wall_seconds || 0)}s<br>in: ${esc(ins)} → out: ${esc(outs)}</div></div>`;
+    }).join(""));
+
+    // pending human decisions
+    setText("#pipeline-pending-hint", pending.length ? `${pending.length} pending` : "none pending");
+    if (!pending.length) {
+      setHtml("#pipeline-pending", `<div class="pipeline-empty">No pending human promotion decisions. Human-gated artifacts appear here when a stage finishes its units.</div>`);
+    } else {
+      setHtml("#pipeline-pending", pending.map(d => `<div class="pipeline-pending-item">
+        <div><div><span class="pill pill-purple">awaiting human</span> <button class="mini-btn" data-pipeline-artifact-show="${attr(d.artifact_id)}">${esc(d.artifact_id)}</button> <span class="hint">stage ${esc(d.stage)} · run ${esc(d.run_id)}</span></div>
+        <div class="pipeline-pending-reason">${esc(d.reason || "")}</div></div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" data-pipeline-decide="approve" data-run-id="${attr(d.run_id)}" data-artifact-id="${attr(d.artifact_id)}">Approve</button>
+          <button class="btn btn-danger btn-sm" data-pipeline-decide="reject" data-run-id="${attr(d.run_id)}" data-artifact-id="${attr(d.artifact_id)}">Reject</button>
+        </div></div>`).join(""));
+    }
+
+    // runs
+    const runs = p.runs || [];
+    setText("#pipeline-runs-hint", `${runs.length} recent run${runs.length === 1 ? "" : "s"}`);
+    if (!runs.length) {
+      setHtml("#pipeline-runs", `<div class="pipeline-empty">No pipeline runs yet. Initialize the program, then press Run pipeline (or run a stage standalone from an exported release bundle).</div>`);
+    } else {
+      setHtml("#pipeline-runs", runs.map(run => {
+        const canResume = run.status === "paused" || run.status === "awaiting_human";
+        const stagesHtml = (run.stages || []).map(s => {
+          const u = s.usage || {};
+          const units = Object.entries(s.units || {}).map(([k, v]) => `${k} ${v}`).join(" · ") || "—";
+          const usage = `tok ${Number(u.tokens) || 0} · calls ${Number(u.calls) || 0}${u.knowledge_calls ? ` · intel ${u.knowledge_calls}` : ""}${u.wall_seconds ? ` · ${Number(u.wall_seconds).toFixed(1)}s` : ""}`;
+          const rel = s.release_id ? `<button class="mini-btn" data-pipeline-release-show="${attr(s.release_id)}">${esc(shortId(s.release_id, 14))}</button>` : "—";
+          return `<tr><td><span class="mono">${esc(s.stage_id)}</span></td><td>${pipelinePill(s.status)}${s.pause_reason ? `<div class="hint">${esc(s.pause_reason)}</div>` : ""}</td><td>${esc(units)}</td><td class="mono" style="font-size:10px">${esc(usage)}</td><td>${rel}</td></tr>`;
+        }).join("");
+        const pendN = (run.pending_decisions || []).filter(x => x.status === "pending").length;
+        return `<div class="pipeline-run">
+          <div class="pipeline-run-head"><div><span class="pipeline-run-id">${esc(run.id)}</span> ${pipelinePill(run.status)} <span class="pill pill-muted">${esc(run.pipeline_id || "?")}</span></div><span class="hint">${esc(fmtDate(run.created_at))}${run.current_stage ? ` · stage ${esc(run.current_stage)}` : ""}</span></div>
+          <table class="pipeline-run-stages"><thead><tr><th>Stage</th><th>Status</th><th>Units</th><th>Usage</th><th>Release</th></tr></thead><tbody>${stagesHtml || `<tr><td colspan="5" class="hint">no stages recorded yet</td></tr>`}</tbody></table>
+          <div class="pipeline-run-actions">
+            ${canResume ? `<button class="btn btn-primary btn-sm" data-pipeline-resume="${attr(run.id)}">▶ Resume ${run.status === "awaiting_human" ? "(after decisions)" : "paused run"}</button>` : ""}
+            ${pendN ? `<span class="pill pill-purple">${pendN} pending decision${pendN === 1 ? "" : "s"}</span>` : ""}
+          </div>
+        </div>`;
+      }).join(""));
+    }
+
+    // artifacts + releases
+    const typeCounts = p.artifact_counts || {};
+    const filter = $("#pipeline-artifact-filter");
+    if (filter) {
+      const types = Object.keys(typeCounts).sort();
+      if (state.pipelineArtifactFilter && !types.includes(state.pipelineArtifactFilter)) state.pipelineArtifactFilter = "";
+      filter.innerHTML = `<option value="">all types</option>` + types.map(t => `<option value="${attr(t)}">${esc(t)} (${typeCounts[t]})</option>`).join("");
+      filter.value = state.pipelineArtifactFilter;
+    }
+    const arts = (p.artifacts || []).filter(a => !state.pipelineArtifactFilter || a.type === state.pipelineArtifactFilter);
+    setHtml("#pipeline-artifact-tbody", arts.length ? arts.map(a => `<tr>
+      <td><span class="pill pill-cyan">${esc(a.type)}</span>${a.subtype ? ` <span class="hint">${esc(a.subtype)}</span>` : ""}</td>
+      <td><span class="pill ${trustPill(a.trust)}">${esc(a.trust)}</span>${a.origin && a.origin !== a.trust ? `<div class="hint">${esc(a.origin)}</div>` : ""}</td>
+      <td><button class="link-btn" data-pipeline-artifact-show="${attr(a.artifact_id)}">${esc(artifactSummaryText(a))}</button><div class="hint">${esc(a.artifact_id)} · ${esc(a.dedupe_key || "")}</div></td>
+      <td><span class="mono" style="font-size:10px">${esc((a.producer && a.producer.stage_id) || "—")}</span></td>
+      <td class="hint">${esc(fmtDate(a.created_at))}</td></tr>`).join("")
+      : `<tr><td colspan="5"><div class="empty-state">${totalArts ? "No artifacts match the selected filter." : "No artifacts yet — run a stage to emit typed assets, observations, leads, findings, intel and coverage."}</div></td></tr>`);
+    setText("#pipeline-artifacts-hint", `${totalArts} artifacts · ${(p.releases || []).length} releases`);
+    const rels = p.releases || [];
+    setHtml("#pipeline-release-list", rels.length ? rels.map(r => {
+      const byType = (r.counts && r.counts.by_type) || {};
+      const typeTxt = Object.entries(byType).map(([k, v]) => `${k}:${v}`).join(" ");
+      const sup = Object.entries(r.suppressed || {}).map(([k, v]) => `${k}:${v}`).join(" ");
+      return `<div class="pipeline-release-item"><div><span class="pipeline-release-id">${esc(r.release_id)}</span> <span class="pill pill-muted">${esc((r.stage && r.stage.id) || "?")}</span><div class="pipeline-release-meta">${esc(typeTxt || "no artifacts")}${sup ? ` · suppressed ${esc(sup)}` : ""} · ${esc(fmtDate(r.created_at))}</div></div><button class="mini-btn" data-pipeline-release-show="${attr(r.release_id)}">show JSON</button></div>`;
+    }).join("") : `<div class="pipeline-empty">No releases yet. A stage run publishes an immutable release snapshot after promotion gates pass.</div>`);
+    $$("#pipeline-artifact-seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.pane === state.pipelineArtifactPane));
+    $("#pipeline-artifacts-pane").hidden = state.pipelineArtifactPane !== "artifacts";
+    $("#pipeline-releases-pane").hidden = state.pipelineArtifactPane !== "releases";
+
+    renderKnowledge(p);
+  }
+
+  function renderKnowledge(p) {
+    const kb = (p && p.knowledge) || {};
+    const cards = kb.cards || [];
+    const counts = kb.counts || {};
+    const hint = $("#knowledge-hint");
+    if (hint) {
+      hint.textContent = kb.configured
+        ? `gateway ready · cache ${kb.cache_entries || 0} · active ${counts.active || 0}`
+        : `VOUCH_VULNMCP_CMD not set · cache ${kb.cache_entries || 0} · active ${counts.active || 0}`;
+    }
+    $$("#knowledge-seg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.pane === state.knowledgePane));
+    const cardsPane = $("#knowledge-cards-pane"), queryPane = $("#knowledge-query-pane");
+    if (cardsPane) cardsPane.hidden = state.knowledgePane !== "cards";
+    if (queryPane) queryPane.hidden = state.knowledgePane !== "query";
+    const host = $("#knowledge-cards");
+    if (!host) return;
+    if (!cards.length) {
+      host.innerHTML = `<div class="pipeline-empty">No technique cards yet. Seed drafts from VulnMCP intel for a CWE, add a card from a write-up, then approve it for reuse across programs.</div>`;
+      return;
+    }
+    host.innerHTML = cards.slice().reverse().map(c => {
+      const body = c.body || {};
+      const notes = (typeof body === "string") ? body : (body.notes || body.summary || "");
+      const sources = (c.sources || []).map(s => typeof s === "string" ? s : JSON.stringify(s)).slice(0, 2).join(" · ");
+      const stPill = c.status === "active" ? "pill-green" : c.status === "draft" ? "pill-amber" : "pill-muted";
+      const action = c.status === "draft"
+        ? `<button class="mini-btn" data-knowledge-card-status="active" data-card-id="${attr(c.id)}">Approve</button>`
+        : c.status === "active"
+          ? `<button class="mini-btn" data-knowledge-card-status="retired" data-card-id="${attr(c.id)}">Retire</button>`
+          : `<button class="mini-btn" data-knowledge-card-status="active" data-card-id="${attr(c.id)}">Restore</button>`;
+      return `<div class="knowledge-card-item"><div class="knowledge-card-head"><span class="pill pill-cyan">${esc(c.category || "*")}</span><span class="pill ${stPill}">${esc(c.status)}</span><span class="knowledge-card-title">${esc(c.title)}</span><span class="knowledge-card-actions">${action}</span></div>${notes ? `<div class="knowledge-card-notes">${esc(String(notes).slice(0, 400))}</div>` : ""}${sources ? `<div class="knowledge-card-src">${esc(sources)}</div>` : ""}</div>`;
+    }).join("");
+  }
+
+  function showPipelineOutput(res, targetSel = "#pipeline-result") {
+    const el = $(targetSel);
+    if (!el) return;
+    let text = "";
+    if (res && res.ok) {
+      const d = res.data;
+      text = typeof d === "string" ? d : JSON.stringify(d, null, 2);
+    } else if (res) {
+      text = [res.stderr || "", (res.data && typeof res.data === "object") ? JSON.stringify(res.data, null, 2) : (res.data || "")].filter(Boolean).join("\n");
+    }
+    if (text.length > 8000) text = text.slice(0, 8000) + "\n… [truncated in dashboard]";
+    el.textContent = text || "(no output)";
+    el.className = "tool-result " + (res && res.ok ? "ok" : "error");
+    el.hidden = false;
+    if (el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  async function runPipelineAction(tool, args, btn, busyText) {
+    const old = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; if (busyText) btn.textContent = busyText; }
+    try {
+      const res = await callTool(tool, args || {});
+      showPipelineOutput(res);
+      if (res && res.ok) toast("Pipeline: " + (res.data && res.data.status ? res.data.status : "ok"), "ok");
+      else toast(toolErrorText(res), "error");
+      await refreshPipeline().catch(() => {});
+      await refreshSummary().catch(() => {});
+      return res;
+    } catch (e) {
+      showPipelineOutput({ ok: false, stderr: e.message || String(e) });
+      toast(e.message || String(e), "error");
+      return null;
+    } finally {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+    }
+  }
+
+  async function pipelineInit(btn) {
+    const args = {
+      name: ($("#pipeline-init-name").value || "").trim(),
+      rate_rps: $("#pipeline-init-rate").value,
+      concurrency: $("#pipeline-init-concurrency").value,
+      budget_tokens: $("#pipeline-init-tokens").value,
+      budget_calls: $("#pipeline-init-calls").value,
+      budget_wall_seconds: $("#pipeline-init-wall").value,
+    };
+    await runPipelineAction("pipeline.init", args, btn, "Initializing…");
+  }
+
+  async function pipelineScopeRefresh(btn) {
+    if (!window.confirm("Re-pin scope.md as this program's authorization snapshot?")) return;
+    await runPipelineAction("pipeline.scope_refresh", {}, btn, "Refreshing…");
+  }
+
+  async function pipelineValidate(btn) {
+    await runPipelineAction("pipeline.validate", {}, btn, "Validating…");
+  }
+
+  function showPipelineJSONModal(title, obj) {
+    openModal(title, `<pre class="tool-result ok" style="white-space:pre-wrap;max-height:62vh;overflow:auto">${esc(JSON.stringify(obj, null, 2))}</pre>`,
+      [{ label: "Close", cls: "btn-ghost", onClick: closeModal }]);
+  }
+
+  async function showPipelineArtifact(id) {
+    let art = ((state.pipeline && state.pipeline.artifacts) || []).find(a => a.artifact_id === id);
+    if (!art) {
+      const res = await callTool("pipeline.artifact", { artifact_id: id });
+      if (!res || !res.ok) { toast(toolErrorText(res), "error"); return; }
+      art = res.data;
+    }
+    showPipelineJSONModal(`Artifact ${id}`, art);
+  }
+
+  async function showPipelineRelease(id) {
+    try {
+      const res = await callTool("pipeline.release", { release_id: id });
+      if (!res || !res.ok) { toast(toolErrorText(res), "error"); return; }
+      showPipelineJSONModal(`Release ${id}`, res.data);
+    } catch (e) { toast(e.message || String(e), "error"); }
+  }
+
+  async function pipelineDecide(btn) {
+    const decision = btn.dataset.pipelineDecide;
+    const runId = btn.dataset.runId, artifactId = btn.dataset.artifactId;
+    let note = "";
+    if (decision === "reject") note = window.prompt("Reason for rejection (optional)", "") || "";
+    btn.disabled = true;
+    try {
+      const res = await callTool("pipeline.decide", { run_id: runId, artifact_id: artifactId, decision, note });
+      if (res && res.ok) {
+        showPipelineOutput(res);
+        toast(`Decision recorded: ${decision} (${(res.data || {}).pending_remaining || 0} pending).`, "ok");
+        await refreshPipeline().catch(() => {});
+      } else toast(toolErrorText(res), "error");
+    } catch (e) { toast(e.message || String(e), "error"); }
+    finally { if (btn.isConnected) btn.disabled = false; }
+  }
+
+  async function pipelineResume(btn) {
+    await runPipelineAction("pipeline.resume", { pipeline_run_id: btn.dataset.pipelineResume },
+      btn, "Resuming…");
+  }
+
+  function openPipelineDefineModal() {
+    const p = state.pipeline || {};
+    const current = JSON.stringify(p.pipeline || {}, null, 2);
+    openModal("Edit pipeline definition",
+      `<p class="fine">Stages are wired by typed ports. Reorder/add/remove stages here, then Save (validated before install).</p><label class="field"><span>pipeline.json</span><textarea id="modal-pipeline-def" rows="18" class="mono" style="font-size:11px">${esc(current)}</textarea></label>`,
+      [
+        { label: "Cancel", cls: "btn-ghost", onClick: closeModal },
+        { label: "Save definition", cls: "btn-primary", onClick: async (btn) => {
+          let defn;
+          try { defn = JSON.parse($("#modal-pipeline-def").value); }
+          catch (e) { toast("Definition JSON invalid: " + e.message, "error"); return; }
+          btn.disabled = true; btn.textContent = "Saving…";
+          try {
+            const res = await callTool("pipeline.define", { definition: defn });
+            showPipelineOutput(res);
+            if (res && res.ok) {
+              toast("Pipeline definition installed.", "ok");
+              closeModal();
+              await refreshPipeline().catch(() => {});
+            } else toast(toolErrorText(res), "error");
+          } catch (e) { toast(e.message || String(e), "error"); }
+          finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = "Save definition"; } }
+        } },
+      ]);
+  }
+
+  function openPipelineRunModal() {
+    const mods = ((state.pipeline && state.pipeline.stage_modules) || []);
+    const options = [`<option value="">Full installed pipeline</option>`]
+      .concat(mods.map(m => `<option value="${attr(m.id)}">standalone: ${esc(m.id)}@${esc(m.version)} — ${esc(m.title || "")}</option>`)).join("");
+    openModal("Run pipeline",
+      `<div class="field"><span>Stage (blank = full pipeline, or one standalone stage)</span><select id="modal-pipeline-stage">${options}</select></div>
+       <label class="field"><span>Standalone input releases (one release id or exported bundle path per line)</span><textarea id="modal-pipeline-inputs" rows="2" placeholder="rel_... or C:\\path\\bundle.json"></textarea></label>
+       <label class="field"><span>Config override JSON (stage-id → config; standalone stage config)</span><textarea id="modal-pipeline-config" rows="5" class="mono" style="font-size:11px" placeholder='{"dast":{"command":["..."]}}'></textarea></label>
+       <div class="form-grid2">
+         <label class="field"><span>Max units (pause after N)</span><input id="modal-pipeline-max-units" type="number" min="1"></label>
+         <label class="field"><span>Budget tokens override</span><input id="modal-pipeline-budget-tokens" type="number" min="0"></label>
+         <label class="field"><span>Budget calls override</span><input id="modal-pipeline-budget-calls" type="number" min="0"></label>
+         <label class="field"><span>Wall seconds override</span><input id="modal-pipeline-wall" type="number" min="0"></label>
+       </div>
+       <p class="fine">Stages without a configured adapter command record blocked coverage and finish completed_with_gaps. Promotion gates pause the run as awaiting_human until decisions are recorded.</p>`,
+      [
+        { label: "Cancel", cls: "btn-ghost", onClick: closeModal },
+        { label: "▶ Run pipeline", cls: "btn-primary", id: "modal-pipeline-run-go", onClick: async (btn) => {
+          let cfg = null;
+          const cfgTxt = ($("#modal-pipeline-config").value || "").trim();
+          if (cfgTxt) {
+            try { cfg = JSON.parse(cfgTxt); } catch (e) { toast("Config JSON invalid: " + e.message, "error"); return; }
+          }
+          const args = {
+            stage: $("#modal-pipeline-stage").value || "",
+            input_release: $("#modal-pipeline-inputs").value || "",
+            config: cfg,
+            max_units: $("#modal-pipeline-max-units").value || "",
+            budget_tokens: $("#modal-pipeline-budget-tokens").value || "",
+            budget_calls: $("#modal-pipeline-budget-calls").value || "",
+            budget_wall_seconds: $("#modal-pipeline-wall").value || "",
+          };
+          btn.disabled = true; btn.textContent = "Running…";
+          try {
+            const res = await callTool("pipeline.run", args);
+            showPipelineOutput(res);
+            if (res && res.ok) {
+              const st = (res.data && res.data.status) || "completed";
+              toast(`Pipeline run: ${st}.`, st === "completed" || st === "completed_with_gaps" ? "ok" : "warn");
+              closeModal();
+              await refreshPipeline().catch(() => {});
+              await refreshSummary().catch(() => {});
+            } else toast(toolErrorText(res), "error");
+          } catch (e) { showPipelineOutput({ ok: false, stderr: e.message || String(e) }); toast(e.message || String(e), "error"); }
+          finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = "▶ Run pipeline"; } }
+        } },
+      ]);
+  }
+
+  async function knowledgeSeed(btn) {
+    const cwe = ($("#knowledge-cwe").value || "").trim();
+    if (!cwe) { toast("Enter a CWE id first (e.g. CWE-89).", "warn"); return; }
+    const old = btn.textContent; btn.disabled = true; btn.textContent = "Seeding…";
+    try {
+      const res = await callTool("knowledge.seed", { cwe, limit: Number($("#knowledge-limit").value) || 3 });
+      if (res && res.ok) {
+        const d = res.data || {};
+        toast(`Drafted ${(d.created || []).length} card(s), skipped ${d.skipped || 0}${d.cache_hit ? " (cached)" : ""}.`, "ok");
+        await refreshPipeline().catch(() => {});
+      } else toast(toolErrorText(res), "error");
+    } catch (e) { toast(e.message || String(e), "error"); }
+    finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+  }
+
+  async function knowledgeCardAdd(btn) {
+    const title = ($("#knowledge-card-title").value || "").trim();
+    if (!title) { toast("Enter a technique card title first.", "warn"); return; }
+    const old = btn.textContent; btn.disabled = true; btn.textContent = "Adding…";
+    try {
+      const res = await callTool("knowledge.card_add", {
+        title,
+        category: ($("#knowledge-card-category").value || "*").trim() || "*",
+        body: ($("#knowledge-card-body").value || "").trim(),
+      });
+      if (res && res.ok) {
+        toast("Technique card added as draft.", "ok");
+        $("#knowledge-card-title").value = ""; $("#knowledge-card-body").value = "";
+        await refreshPipeline().catch(() => {});
+      } else toast(toolErrorText(res), "error");
+    } catch (e) { toast(e.message || String(e), "error"); }
+    finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+  }
+
+  async function knowledgeCardStatus(btn) {
+    const id = btn.dataset.cardId, status = btn.dataset.knowledgeCardStatus;
+    btn.disabled = true;
+    try {
+      const res = await callTool("knowledge.card_status", { card_id: id, status });
+      if (res && res.ok) {
+        toast(`Card ${status}.`, "ok");
+        await refreshPipeline().catch(() => {});
+      } else toast(toolErrorText(res), "error");
+    } catch (e) { toast(e.message || String(e), "error"); }
+    finally { if (btn.isConnected) btn.disabled = false; }
+  }
+
+  async function knowledgeQuery(btn) {
+    const tool = ($("#knowledge-tool").value || "").trim();
+    if (!tool) { toast("Enter a VulnMCP tool name.", "warn"); return; }
+    let params = {};
+    const raw = ($("#knowledge-params").value || "").trim();
+    if (raw) {
+      try { params = JSON.parse(raw); }
+      catch (e) { toast("Params JSON invalid: " + e.message, "error"); return; }
+    }
+    const el = $("#knowledge-result");
+    const old = btn.textContent; btn.disabled = true; btn.textContent = "Querying…";
+    try {
+      const res = await callTool("knowledge.query", { tool, params });
+      if (res && res.ok) {
+        const d = res.data || {};
+        el.textContent = JSON.stringify({
+          tool: d.tool, params: d.params, redacted_keys: d.redacted_keys,
+          cache_hit: d.cache_hit, digest: d.digest, citations: d.citations,
+          result: d.result,
+        }, null, 2).slice(0, 8000);
+        el.className = "tool-result ok"; el.hidden = false;
+        toast(`Knowledge query ok${d.cache_hit ? " (cache hit)" : ""}.`, "ok");
+        await refreshPipeline().catch(() => {});
+      } else {
+        el.textContent = toolErrorText(res);
+        el.className = "tool-result error"; el.hidden = false;
+        toast(toolErrorText(res), "error");
+      }
+    } catch (e) {
+      el.textContent = e.message || String(e);
+      el.className = "tool-result error"; el.hidden = false;
+      toast(e.message || String(e), "error");
+    } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = old; } }
+  }
+
   // ---- event bindings ------------------------------------------------------
   function bindEvents() {
     // workspace bar
@@ -2805,6 +3314,60 @@
     });
     $$("#lesson-mode-seg .seg-btn").forEach(b => b.addEventListener("click", () => setLessonMode(b.dataset.lessonMode)));
     $("#btn-lesson-sync").addEventListener("click", syncLessons);
+
+    // pipeline + knowledge
+    $("#btn-pipeline-init").addEventListener("click", (e) => pipelineInit(e.currentTarget));
+    $("#btn-pipeline-refresh").addEventListener("click", async () => {
+      try { await refreshPipeline(); toast("Pipeline refreshed.", "ok"); }
+      catch (e) { toast(e.message || String(e), "error"); }
+    });
+    $("#btn-pipeline-scope-refresh").addEventListener("click", (e) => pipelineScopeRefresh(e.currentTarget));
+    $("#btn-pipeline-validate").addEventListener("click", (e) => pipelineValidate(e.currentTarget));
+    $("#btn-pipeline-define").addEventListener("click", openPipelineDefineModal);
+    $("#btn-pipeline-run").addEventListener("click", openPipelineRunModal);
+    $$("#pipeline-artifact-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
+      state.pipelineArtifactPane = b.dataset.pane === "releases" ? "releases" : "artifacts";
+      renderPipeline();
+    }));
+    $("#pipeline-artifact-filter").addEventListener("change", (e) => {
+      state.pipelineArtifactFilter = e.target.value || "";
+      renderPipeline();
+    });
+    $("#pipeline-runs").addEventListener("click", (e) => {
+      const t = e.target; if (!t || !t.closest) return;
+      const resume = t.closest("[data-pipeline-resume]");
+      if (resume) { pipelineResume(resume); return; }
+      const rel = t.closest("[data-pipeline-release-show]");
+      if (rel) { showPipelineRelease(rel.dataset.pipelineReleaseShow); return; }
+      const art = t.closest("[data-pipeline-artifact-show]");
+      if (art) showPipelineArtifact(art.dataset.pipelineArtifactShow);
+    });
+    $("#pipeline-pending").addEventListener("click", (e) => {
+      const t = e.target; if (!t || !t.closest) return;
+      const dec = t.closest("[data-pipeline-decide]");
+      if (dec) { pipelineDecide(dec); return; }
+      const art = t.closest("[data-pipeline-artifact-show]");
+      if (art) showPipelineArtifact(art.dataset.pipelineArtifactShow);
+    });
+    $("#pipeline-artifact-tbody").addEventListener("click", (e) => {
+      const art = e.target && e.target.closest ? e.target.closest("[data-pipeline-artifact-show]") : null;
+      if (art) showPipelineArtifact(art.dataset.pipelineArtifactShow);
+    });
+    $("#pipeline-release-list").addEventListener("click", (e) => {
+      const rel = e.target && e.target.closest ? e.target.closest("[data-pipeline-release-show]") : null;
+      if (rel) showPipelineRelease(rel.dataset.pipelineReleaseShow);
+    });
+    $$("#knowledge-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
+      state.knowledgePane = b.dataset.pane === "query" ? "query" : "cards";
+      renderPipeline();
+    }));
+    $("#btn-knowledge-seed").addEventListener("click", (e) => knowledgeSeed(e.currentTarget));
+    $("#btn-knowledge-card-add").addEventListener("click", (e) => knowledgeCardAdd(e.currentTarget));
+    $("#btn-knowledge-query").addEventListener("click", (e) => knowledgeQuery(e.currentTarget));
+    $("#knowledge-cards").addEventListener("click", (e) => {
+      const b = e.target && e.target.closest ? e.target.closest("[data-knowledge-card-status]") : null;
+      if (b) knowledgeCardStatus(b);
+    });
   }
 
   // ---- boot ----------------------------------------------------------------

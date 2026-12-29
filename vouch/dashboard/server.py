@@ -169,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/summary":
                 ws = data.resolve_workspace(self._query().get("workspace"))
                 return self._json(data.full_summary(ws))
+            if path == "/api/pipeline":
+                ws = data.resolve_workspace(self._query().get("workspace"))
+                return self._json(data.pipeline_payload(ws))
+            if path == "/api/knowledge":
+                ws = data.resolve_workspace(self._query().get("workspace"))
+                return self._json(data.knowledge_payload(ws))
             if path == "/api/reports":
                 ws = data.resolve_workspace(self._query().get("workspace"))
                 return self._json(data.reports_payload(ws))

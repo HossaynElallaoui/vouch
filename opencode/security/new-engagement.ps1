@@ -54,7 +54,15 @@ $vouch = Get-Command vouch -ErrorAction SilentlyContinue
 if ($vouch) {
     & vouch init --workspace $dest | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Host "Warning: vouch init failed for $dest" }
-    else { Write-Host "Initialized vouch ledger: $dest\.vouch" }
+    else {
+        Write-Host "Initialized vouch ledger: $dest\.vouch"
+        & vouch pipeline init --workspace $dest --name $Name | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Warning: pipeline init failed for $dest (fill scope.md, then run: vouch pipeline init --workspace `"$dest`")"
+        } else {
+            Write-Host "Initialized pipeline program: $dest\.vouch\pipeline"
+        }
+    }
 } else {
     Write-Host "Note: vouch is not on PATH; run vouch init --workspace <program> before testing."
 }

@@ -17,6 +17,8 @@ Built as a standalone Python (stdlib-only) CLI, inspired by ideas from
 | **Digest + brief** | Long prompts and transcripts burn the context window | `vouch digest` returns a deterministic, byte-capped ledger snapshot (default 4000 bytes); `vouch brief` returns a bounded worker work order (default 3000 bytes: scope excerpt, asset state, top matched skills, stop conditions, strict ≤2000-char return contract); dashboard runs default to digest-mode prompts and auto-log prompt shape |
 | **Todo chain + trace search** | Steps are forgotten; logs are scattered | Durable todos with dependencies (`--after fact:FA1`, `finding:F-1`, `asset:url`) auto-unlock on facts; `log`/`events`/`search` cover events, nodes, findings, assets, todos and lessons |
 | **Lessons loop** | Repeating closed mistakes | Deterministic extraction on finding disposition (confirmed / false_positive / duplicate / fixed), evidence-gated admission, disposition-aware retraction, `off|shadow|inject` modes, nonce-framed injection capped at 8 lessons / 1800 chars |
+| **Modular hunting pipeline** | Linear, stateful hunting leaks context and breaks when stages change | Declarative DAG of reusable stage modules (OSINT → INTEL → DAST → PENTEST or your own) wired by typed artifact ports; each program pins `program_id` + scope snapshot; stage runs are resumable (deterministic units/checkpoints), budgeted, rate-limited, evidence/signal/human gated, and hand off immutable release snapshots; standalone stages can run from exported bundles |
+| **VulnMCP knowledge gateway** | Vulnerability intel/write-up lookups leak target data or flood prompts | Read-only allowlisted VulnMCP MCP calls through a sanitizing, cached, audited gateway + human-approved target-agnostic `technique_card` library |
 
 ## Layout
 
@@ -31,6 +33,10 @@ vouch/
     telemetry.py      prompt composition telemetry, budgets, todo chain
     context.py        bounded digest, run prompt (digest/full), skill matching, brief
     lessons.py        evidence-gated lessons with shadow mode and retraction
+    artifacts.py      typed artifact envelope/store, program identity + scope snapshot, releases/bundles
+    stages.py         stage module manifests/registry, pipeline definitions + DAG/type validation
+    pipeline.py       resumable stage runner: units, budgets, promotion gates, HITL, adapters
+    knowledge.py      read-only VulnMCP MCP gateway (sanitize/cache) + technique cards
     cli.py            argparse CLI
     dashboard/        stdlib HTTP server + single-page operator UI
       data.py         workspaces, reports/evidence, tool bridge, report draft/save
@@ -50,9 +56,10 @@ opencode/             OpenCode security stack: agents, commands, skills, context
 
 Data locations:
 
-- Workspace DB: `<workspace>/.vouch/vouch.db` (assets, nodes, findings, evidence, retests, prompt events, budgets, todos, events)
+- Workspace DB: `<workspace>/.vouch/vouch.db` (assets, nodes, findings, evidence, retests, prompt events, budgets, todos, events, plus pipeline `artifacts`, `releases`, `pipeline_runs`, `stage_runs`, `stage_units`, `pending_decisions`, `knowledge_queries`)
+- Pipeline files: `<workspace>/.vouch/pipeline/pipeline.json`, custom stage manifests in `<workspace>/.vouch/pipeline/stages/*.json`, per-unit adapter I/O under `<workspace>/.vouch/pipeline/runs/<stage_run_id>/`
 - Command evidence: `<workspace>/evidence/commands/<UTC-stamp>-<id>/` (`stdout.txt`, `stderr.txt`, `metadata.json`)
-- Lessons library DB: `~/.vouch/library.db` (override with `VOUCH_LIBRARY_DB`)
+- Lessons library DB: `~/.vouch/library.db` (override with `VOUCH_LIBRARY_DB`; also holds global `knowledge_cache` + `technique_cards`)
 
 ## Usage
 
@@ -97,6 +104,7 @@ vouch finding bind F-1 --workspace <eng> --file evidence/commands/<stamp>/stdout
   --quote "alice@example.test"
 vouch finding status F-1 --workspace <eng> confirmed   # exit 2 REFUSED if not verified
 vouch finding verify F-1 --workspace <eng>             # re-checks file hash + quote
+vouch finding verify-all --workspace <eng>             # bulk re-check every finding's evidence (exit 1 on drift)
 vouch finding retest F-1 --workspace <eng> fixed --note "patched 2026-12-15"
 ```
 
@@ -105,6 +113,7 @@ Gate details:
 - `confirmed` and `fixed` require ≥ 1 verified binding; `refused` exits with code 2 and prints `REFUSED: ...` on stderr.
 - Retest verdicts that promote a finding (`fixed`, or `reproduced` on a `fixed` finding) go through the same gate.
 - `verify` never overwrites a recorded hash on mismatch — a tampered evidence file stays flagged until the original bytes return.
+- `verify-all` re-checks every finding's bindings in one pass (exits 1 on any drift); `vouch digest` runs the same check read-only and adds an evidence line under *Findings by status*, pointing here when any confirmed/fixed finding no longer verifies on disk.
 
 ### 4. Prompt telemetry and budgets
 
@@ -173,6 +182,111 @@ vouch brief --workspace <eng> --asset https://target/api/orders/42 `
   `context.build_run_prompt` — digest mode = digest + run rules + operator focus;
   full mode = focus verbatim — and record the section shape under lane `security-lead`
   (`prompt_events`), so digest/full prompt composition is observable with `vouch prompt stats`.
+
+### 8. Modular hunting pipeline (OSINT -> DAST -> Pentest)
+
+Each engagement workspace is also a pipeline **program**: `vouch pipeline init` pins a random
+`program_id` + `scope.md` snapshot, writes `.vouch/pipeline/pipeline.json` (default stages:
+`osint -> intel -> dast -> pentest`), and refuses to run if `scope.md` changes until
+`vouch pipeline scope-refresh` is run.
+
+```powershell
+vouch pipeline init --workspace <eng> --name "Acme" --rate-rps 5 --concurrency 2 `
+  --budget-tokens 300000 --budget-calls 100 --wall-seconds 3600
+vouch pipeline show --workspace <eng>
+vouch pipeline stages
+vouch pipeline validate --file custom-pipeline.json
+vouch pipeline define custom-pipeline.json --workspace <eng>   # add/remove/reorder stages
+vouch pipeline run --workspace <eng>                          # full pipeline (or --stage <id> standalone)
+vouch pipeline run --workspace <eng> --stage marker --input-release rel_... --config stage-cfg.json
+vouch pipeline run --workspace <eng> --config run-config.json # per-stage config overrides
+vouch pipeline status --workspace <eng> [prun_...]
+vouch pipeline resume <prun_...> [--max-units N] [--budget-tokens N --budget-calls N --wall-seconds N]
+vouch pipeline decide <stage_run_id> <artifact_id> approve|reject --note "..."
+vouch pipeline release list|show|export|import ...
+vouch pipeline artifact list|show ...
+```
+
+**Stage contract** — a stage module is a JSON manifest (`apiVersion: pipeline/v1`,
+`kind: StageModule`). Built-ins: `osint`, `intel`, `dast`, `pentest`; add your own in
+`<ws>/.vouch/pipeline/stages/*.json` or `$VOUCH_STAGES_DIR/*.json`:
+
+- `metadata`: `id`, `version`, `title`, `category`.
+- `inputs`: `[{port, accepts:[artifact types], required}]`; `outputs`: `[{port, emits:[...]}]`
+  (every module must emit `coverage`, which flows forward so gaps are visible).
+- `execution`: `adapter` (`command` | `scope_seed` | `vuln_intel`), `unit_source`
+  (`scope` | `asset` | `lead` | `observation` | `input_artifact`), `time_cap_seconds`,
+  `max_units`, `failure`.
+- `promotion`: per-type boundary rules — `always`, `require_evidence_refs` (file must exist inside
+  the workspace and match its SHA-256), `require_trust`, `min_signal`, `min_confidence`,
+  `human_gate_when` (`always`, `impact>=high`, `confidence<0.7`, `severity>=high`, ...).
+- `ai`: `plane` label + per-stage `budget {tokens, calls, wall_seconds}` (0 = uncapped).
+- `knowledge_access`: `mode`, tool allowlist + query quotas; `rate_limits.inherit_program_profile`.
+
+**Artifact + release contract** — immutable typed artifacts (`artifacts` table) carry:
+`schema_version, artifact_id, content_digest, type, subtype, program_id, scope_snapshot, producer,
+origin` (`observed|derived|inferred|human`), `trust` (`observed|derived|inferred|human_confirmed`),
+`lineage {input_artifact_ids, input_digest}`, `evidence_refs [{path, sha256, kind}]`,
+`dedupe_key, signal, sensitivity (public|internal|secret), supersedes, payload`.
+Types: `asset, observation, lead, finding, coverage, request, decision, intel, technique_card`.
+Duplicate `(type, dedupe_key)` returns the existing artifact; cross-program writes are refused;
+secret-sensitivity payloads are redacted before being handed to adapters. A completed stage run
+creates an immutable **release** snapshot (pinned artifact index + digest). `release export`
+writes a self-verifying bundle; `release import` adopts the program in a fresh workspace (or
+refuses if the workspace is pinned to another program), so a stage can be run standalone from a
+handoff bundle without re-running upstream stages.
+
+**Pipeline wiring** — `pipeline.json` declares stage instances and input ports wired to upstream
+output ports, e.g.
+`{"id":"dast", "module":"dast", "inputs":{"targets":[{"from":"osint","port":"assets"}],
+"knowledge":[{"from":"intel","port":"intel"}]}}`. `validate`/`define` check DAG order (upstream
+must appear earlier), port names, accepted/emitted type compatibility, required inputs, and module
+versions. Reordering/adding/removing stages is editing this file (or exporting the JSON as a
+template for other programs); `--stage <id>` runs one module standalone with optional
+`--input-release <release-id|bundle.json>`.
+
+**Command adapter contract** — `dast`/`pentest` (and any module using the `command` adapter)
+run `config.command` once per work unit with env vars: `VOUCH_WORKSPACE`,
+`VOUCH_STAGE_ID/MODULE/VERSION/RUN_ID/UNIT_KEY`, `VOUCH_STAGE_INPUT` (unit JSON: program profile,
+scope excerpt, `unit_artifact`, `artifacts`, active `technique_cards`, budget/usage),
+`VOUCH_STAGE_OUTPUT`, `VOUCH_STAGE_CONFIG`, `VOUCH_STAGE_WORKDIR`, `VOUCH_RATE_RPS`,
+`VOUCH_CONCURRENCY`, `VOUCH_BUDGET_TOKENS/CALLS/WALL_SECONDS`. The adapter writes JSON
+`{"artifacts":[{type, payload, dedupe_key?, origin?, trust?, evidence_refs?, signal?, ...}],
+"usage":{tokens, calls, turns, knowledge_calls}}` (or an array/JSONL of artifacts) to
+`VOUCH_STAGE_OUTPUT`. Built-in `osint` defaults to `scope_seed` (emits scope.md URLs/domains/IPs
+as observed asset artifacts); `intel` defaults to `vuln_intel` (looks up generic
+product/version/CWE/CVE keys via the knowledge gateway and emits advisory `intel` artifacts).
+A stage with no configured command records blocked coverage and completes `completed_with_gaps`.
+
+**Resume, budgets and HITL** — work units have deterministic keys and digests; `pipeline resume`
+skips completed units and retries pending/failed/blocked ones (no duplicate re-runs). Budgets cap
+tokens/calls/wall-time/units (`--max-units`), pausing with `pause_reason` (`budget:tokens`,
+`budget:calls`, `time_cap`, `max_units`); raise caps on resume. Promotion gates pause the stage as
+`awaiting_human`; `pipeline decide` records approve/reject per pending artifact, then
+`pipeline resume <prun>` finalizes the release (rejected artifacts are suppressed, never promoted).
+Every unit emits `coverage` (done/failed/blocked/skipped), and stage runs record usage
+(`tokens, calls, turns, knowledge_calls, units_*, wall_seconds`).
+
+### 9. VulnMCP knowledge gateway + technique cards
+
+`vouch knowledge query <tool> [--params JSON]` calls a **read-only allowlist** of VulnMCP tools
+over MCP stdio (JSON-RPC 2.0; set `VOUCH_VULNMCP_CMD`, e.g.
+`poetry --directory C:\VulnMCP run vulnmcp`, or `profile.knowledge.command`). Automated stages can
+never call write tools like `create_sighting` (refused, exit 2). Every call:
+- drops forbidden outbound keys (`program_id`, `workspace`, `target`, `host`, `url`, `path`,
+  `evidence`, `token`, `secret`, ...) and scrubs URLs/IPs/emails/local paths from string values,
+  so target context is never sent;
+- caches target-agnostic results globally in the library DB keyed by `(tool, sanitized params)`
+  with TTL (`VOUCH_KNOWLEDGE_TTL` or profile `knowledge.ttl_seconds`, default 86400s);
+- audits the call in `knowledge_queries` + a `knowledge.query` workspace event and returns source
+  citations. The `intel` stage emits `intel` artifacts marked `advisory_only`, `trust: inferred`
+  (intel can seed leads but never satisfies the finding evidence gate).
+
+`vouch knowledge cards list|add|approve|retire|render|seed` manages target-agnostic
+`technique_cards` (library DB, statuses `draft|active|retired`). `seed --cwe CWE-89 --limit 3`
+drafts cards from VulnMCP records; edit/distill them (or `cards add` from a write-up) and
+`approve` to make them reusable. Active cards are passed to command adapters in unit input
+(`technique_cards`) and renderable with `knowledge cards render --category <class>`.
 
 ## Dashboard
 
@@ -300,13 +414,23 @@ gate refusals show the `REFUSED:` reason.
 - **MCP servers** card (under Exploration graph): status list with Connect/Disconnect and
   refresh; the agent sees the change on its next step.
 
+**4. Pipeline & Knowledge** — the modular hunting pipeline and VulnMCP gateway over the same workspace.
+
+- **Pipeline program** — shows pinned `program_id`, scope snapshot, scope-drift warning, pipeline id/version and counts. **Initialize pipeline** pins the program + scope snapshot and installs `.vouch/pipeline/pipeline.json`; **Refresh scope snapshot** re-pins after an authorized `scope.md` change (profile fields: rate limit, concurrency, token/call/wall budgets).
+- **Stages & wiring** — renders each declared stage instance with module@version, adapter/unit source, typed input wiring (`targets ← osint.assets`) and outputs, plus the reusable **stage module registry** (ports, adapter, unit source, AI plane, budget). **Validate** checks the installed definition; **Edit definition JSON** validates and installs a reordered/edited pipeline with custom stage plugins.
+- **Run pipeline** — modal to run the full pipeline or one standalone stage (`--stage <module>`), with optional input release ids/bundle paths, per-stage config JSON (e.g. adapter commands), max-units pause, and budget overrides. Paused / `awaiting_human` runs show **Resume**; every run lists stage status, unit counts, token/call/intel usage, pause reason and release link.
+- **Human decisions** — pending promotion-gate artifacts with **Approve** / **Reject** actions (`pipeline.decide`); resuming after all decisions finalizes the release.
+- **Artifacts & releases** — filterable recent artifact table (type, origin/trust, summary, producer, time) with a JSON viewer for the full envelope; **Releases** lists immutable handoff snapshots (counts, suppressed reasons) with full release JSON on demand.
+- **VulnMCP knowledge** — technique-card management (seed draft cards from a CWE, add a card manually, approve/retire/restore with human review, render active cards) and a **Query** pane for sanitized, cached read-only VulnMCP tool calls with citations/redaction display. Shows whether the gateway is configured (`VOUCH_VULNMCP_CMD`), cache size and active-card count.
+
 API notes: all endpoints are JSON under `/api/*` (`/api/health` incl. `programs_root` /
 `legacy_root`, `/api/workspaces` incl. `location` / `last_activity` / `title`,
-`/api/summary`, `/api/reports`, `/api/file`, `/api/raw`, `/api/models`, `/api/agents`,
+`/api/summary`, `/api/pipeline`, `/api/knowledge`, `/api/reports`, `/api/file`, `/api/raw`, `/api/models`, `/api/agents`,
 `/api/runs`, `/api/run/<id>[/events|/stream|/stop|/workers]`, `/api/run/start`,
 `/api/run/<id>/instruct`, `/api/run/<id>/wrapup`, `/api/run/<id>/compact`,
 `/api/run/<id>/checkpoint`, `/api/run/<id>/fresh`, `/api/mcp`, `/api/mcp/action`,
 `/api/tool`, `/api/report/draft`, `/api/report/save`, `/api/workspace/create`).
+`POST /api/tool` also exposes pipeline actions (`pipeline.init|scope_refresh|validate|define|run|resume|decide|status|artifact|release`) and knowledge actions (`knowledge.query|cards|seed|card_add|card_status`).
 `POST /api/run/start` accepts `model` (lead), `worker_model` (sub-agents), `budget_tokens`,
 `budget_turns`, `reserve_pct` and `prompt_mode` alongside the agent/prompt fields; snapshots
 and run history rows echo `worker_model` and the effective budget. File access
@@ -342,9 +466,11 @@ agents, slash commands (`/hunt`, `/chain`, `/triage`, `/report`, `/intel`, `/set
 `/vouch`), 889 local security skills plus the Rifteo skills and engagement contexts, and
 the helper scripts (`rebuild-index.py`, `update.ps1`, `update-all.ps1`,
 `new-engagement.ps1`). `opencode/models.md` and `opencode/models.json` list the current
-configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI), their 140 models, the
-built-in `opencode/*` free models and the agent model tiering. Paths in the copied files
-use `%USERPROFILE%`; third-party `external/` trees keep their own licenses.
+configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI, ExosAI GLM 5.3 Flash
+Abliterated Free, Sybil) and the live OpenCode model catalog — 657 models, including the
+9 built-in `opencode/*` free models, OpenRouter, and the free ExosAI/GLM 5.3 models —
+plus agent model tiering (refresh with `python tools\gen_models.py`). Paths in the copied
+files use `%USERPROFILE%`; third-party `external/` trees keep their own licenses.
 
 **`opencode.jsonc` is intentionally not committed** — it holds live provider API keys and
 machine-specific paths. See [`opencode/README.md`](opencode/README.md) for the settings the
@@ -358,9 +484,17 @@ python tests\test_vouch.py
 ```
 
 Covers boundary framing + marker neutralization + evidence capture, coverage
-denominator, evidence gate (raw, gzip HTTP, tamper detection), nodes/unlocking
+denominator, evidence gate (raw, gzip HTTP, tamper detection), bulk `verify-all`
+(good path, tamper path, event logging, empty-workspace failure), nodes/unlocking
 todos, budgets/wrap-up, prompt telemetry, lesson shadow/inject + retraction,
-retest gates, events/search, plus dashboard backend: path containment, tool
+retest gates, events/search, modular pipeline (program/scope pinning + drift
+refusal, DAG/type validation, custom stage plugin, add/remove/reorder wiring,
+resumable units/max-units pause, evidence + signal + human promotion gates,
+approve/reject decisions, token-budget pause/resume, release export/import with
+digest verification + cross-program refusal, standalone stage from bundle,
+VulnMCP gateway sanitization/cache/read-only refusal/technique cards + intel
+stage, dashboard pipeline/knowledge payloads + tool bridge + Pipeline tab static
+markers), plus dashboard backend: path containment, tool
 bridge (init/asset/finding/bind/verify/gate/retest/todo/fact/budget/exec),
 report draft/save, demo runner start/stop and persisted events, programs-root/env
 override and workspace location/title/last-activity fields, demo worker lifecycle and

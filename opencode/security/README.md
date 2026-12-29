@@ -5,7 +5,7 @@
 - `rebuild-index.py` — regenerates both indexes from the local skills folder and the cloned repos.
 - `update.ps1` — `git pull`s both Rifteo repos and rebuilds the indexes.
 - `update-all.ps1` — the above plus Kali package lists and nuclei templates.
-- `new-engagement.ps1` — scaffolds `~/security-engagements/<name>/` from the template. Use `-Scope site` for a single site authorized in a conversation with its owner, or omit it for a full engagement.
+- `new-engagement.ps1` — scaffolds `~/security-engagements/<name>/` (or the programs root) from the template, then runs `vouch init` and `vouch pipeline init` so the program is ledger- and pipeline-ready. Use `-Scope site` for a single site authorized in a conversation with its owner, or omit it for a full engagement.
 
 Related config:
 
