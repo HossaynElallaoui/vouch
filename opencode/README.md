@@ -53,9 +53,11 @@ Copy-Item .\opencode\AGENTS.md "$env:USERPROFILE\.config\opencode\AGENTS.md" -Fo
 Then:
 
 - `vouch pipeline init --workspace <program>` — pin the program identity + scope snapshot and
-  install `.vouch/pipeline/pipeline.json` (the `new-engagement.ps1` script runs this for you after
-  `vouch init` when `scope.md` is filled). See the root README for the stage/artifact contract and
-  VulnMCP knowledge gateway (`VOUCH_VULNMCP_CMD`).
+  install `.vouch/pipeline/pipeline.json` with the default `bb-methodology` template
+  (`osint -> js-grab -> js-analyze -> intel -> dast -> pentest -> triage`, each stage injecting
+  its phase, skill IDs, instructions and stop conditions). The `new-engagement.ps1` script runs
+  this for you after `vouch init` when `scope.md` is filled. See the root README for the
+  stage/artifact contract and VulnMCP knowledge gateway (`VOUCH_VULNMCP_CMD`).
 
 - `python ~/.config/opencode/security/rebuild-index.py` — rebuild `skill-index.md` and
   `context-index.md` after the config is in place (absolute paths are generated from

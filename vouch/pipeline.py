@@ -7,8 +7,11 @@ Each stage module runs in its own invocation with:
   * explicit pause states: paused (budget/time/max-units) and awaiting_human
   * promotion gates at the stage boundary (scope/program guard, evidence hash
     validation, dedupe, thresholds, human approval) -> immutable release
-  * adapters: per-unit external commands (any tool/agent), scope-seeded OSINT,
+  * adapters: per-unit external commands (any tool), OpenCode agent stages
+    (security-helper with the stage methodology skills), scope-seeded OSINT,
     VulnMCP intel lookups; usage can be reported back for budget accounting
+  * methodology context (phase, skill ids, instructions, stop conditions) from
+    the default bb-methodology template in every unit's input + environment
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -81,11 +85,67 @@ def _tail(text: str, n: int = 400) -> str:
     return text[-n:]
 
 
+def _discover_opencode_cli() -> str:
+    """Locate the OpenCode CLI for agent-adapter stages."""
+    candidates = [
+        os.environ.get("VOUCH_OPENCODE_CLI"),
+        os.environ.get("OPENCODE_CLI"),
+        str(Path(os.environ.get("LOCALAPPDATA", "")) /
+            "Programs/ai.opencode.desktop/resources/opencode-cli.exe"),
+        str(Path(os.environ.get("APPDATA", "")) /
+            "ai.opencode.desktop/cli/2.5.1-x64/opencode-cli.exe"),
+        shutil.which("opencode-cli"),
+        shutil.which("opencode"),
+    ]
+    for c in candidates:
+        c = str(c or "").strip().strip('"')
+        if c and Path(c).is_file():
+            return c
+    return ""
+
+
 # ---- program/pipeline setup ---------------------------------------------
+
+_LEGACY_DEFAULT_V1 = {
+    "apiVersion": "pipeline/v1",
+    "id": "default-web",
+    "version": "1",
+    "stages": [
+        {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+        {"id": "intel", "module": "intel", "version": "1.0.0",
+         "inputs": {"sources": [{"from": "osint", "port": "assets"}]}},
+        {"id": "dast", "module": "dast", "version": "1.0.0",
+         "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                    "knowledge": [{"from": "intel", "port": "intel"}]}},
+        {"id": "pentest", "module": "pentest", "version": "1.0.0",
+         "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                    "leads": [{"from": "dast", "port": "leads"}],
+                    "knowledge": [{"from": "intel", "port": "intel"}]}},
+    ],
+}
+
+
+def _is_legacy_default_pipeline(ws: Path) -> bool:
+    """True when the workspace still has the untouched v1 default-web template."""
+    p = pipeline_def_path(ws)
+    if not p.is_file():
+        return False
+    try:
+        defn = _read_json_file(p, "pipeline definition")
+    except db.VouchError:
+        return False
+    return isinstance(defn, dict) and defn == _LEGACY_DEFAULT_V1
+
 
 def load_pipeline_def(ws: Path, registry: dict[str, dict] | None = None) -> dict:
     registry = registry if registry is not None else stages.load_registry(ws)
     p = pipeline_def_path(ws)
+    if _is_legacy_default_pipeline(ws):
+        defn = stages.default_pipeline()
+        stages.validate_pipeline(defn, registry)
+        p.write_text(json.dumps(defn, indent=2, ensure_ascii=False) + "\n",
+                     encoding="utf-8")
+        return defn
     defn = _read_json_file(p, "pipeline definition") if p.is_file() else stages.default_pipeline()
     stages.validate_pipeline(defn, registry)
     return defn
@@ -101,6 +161,15 @@ def save_pipeline_def(ws: Path, defn: dict) -> dict:
     return {"ok": True, "validation": validation, "file": str(pipeline_def_path(ws))}
 
 
+def _install_default_pipeline(ws: Path, reg: dict[str, dict]) -> dict:
+    defn = stages.default_pipeline()
+    stages.validate_pipeline(defn, reg)
+    pfile = pipeline_def_path(ws)
+    pfile.write_text(json.dumps(defn, indent=2, ensure_ascii=False) + "\n",
+                     encoding="utf-8")
+    return defn
+
+
 def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = None,
                   template: str | None = None, repin_scope: bool = False) -> dict:
     ws = Path(ws)
@@ -113,6 +182,7 @@ def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = N
         (pdir / "stages").mkdir(parents=True, exist_ok=True)
         reg = stages.load_registry(ws)
         pfile = pipeline_def_path(ws)
+        upgraded = False
         if template:
             tpath = Path(template).expanduser()
             defn = _read_json_file(tpath, "pipeline template")
@@ -120,10 +190,10 @@ def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = N
             pfile.write_text(json.dumps(defn, indent=2, ensure_ascii=False) + "\n",
                              encoding="utf-8")
         elif not pfile.is_file():
-            defn = stages.default_pipeline()
-            stages.validate_pipeline(defn, reg)
-            pfile.write_text(json.dumps(defn, indent=2, ensure_ascii=False) + "\n",
-                             encoding="utf-8")
+            _install_default_pipeline(ws, reg)
+        elif _is_legacy_default_pipeline(ws):
+            _install_default_pipeline(ws, reg)
+            upgraded = True
         defn = load_pipeline_def(ws, reg)
         out = {
             "ok": True,
@@ -131,6 +201,7 @@ def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = N
             "pipeline": defn,
             "pipeline_file": str(pfile),
             "stage_modules": sorted(reg),
+            "upgraded_default": upgraded,
         }
     finally:
         con.close()
@@ -460,6 +531,8 @@ def _unit_candidates(manifest: dict, entry: dict, stage_inputs: dict[str, list[d
         return source, [a for a in all_arts if a["type"] == "lead"]
     if source == "observation":
         return source, [a for a in all_arts if a["type"] == "observation"]
+    if source == "finding":
+        return source, [a for a in all_arts if a["type"] == "finding"]
     return source, [a for a in all_arts if a["type"] in accepts]
 
 
@@ -654,13 +727,33 @@ def _emit_adapter_artifacts(con, ws: Path, run: dict, manifest: dict,
     return out_ids
 
 
+def _effective_methodology(manifest: dict, entry: dict,
+                           pipeline_methodology: dict | None = None) -> dict:
+    plan = pipeline_methodology if isinstance(pipeline_methodology, dict) else {}
+    base = manifest.get("methodology") if isinstance(manifest.get("methodology"), dict) else {}
+    meth = _deep_merge(base, {})
+    if plan.get("name") and not meth.get("name"):
+        meth["name"] = plan["name"]
+    if plan.get("phases") and not meth.get("phases"):
+        meth["phases"] = list(plan["phases"])
+    ctx = str(plan.get("context") or "").strip()
+    if ctx and not (meth.get("contexts") or []):
+        meth["contexts"] = [ctx]
+    override = entry.get("methodology") if isinstance(entry.get("methodology"), dict) else {}
+    if override:
+        meth = _deep_merge(meth, override)
+    return meth
+
+
 def _unit_input_payload(ws: Path, run: dict, manifest: dict, config: dict, prog: dict,
                         unit: dict, stage_inputs: list[dict], unit_artifact: dict | None,
-                        budget: dict, usage: dict, active_cards: list[dict]) -> dict:
+                        budget: dict, usage: dict, active_cards: list[dict],
+                        methodology: dict | None = None) -> dict:
     scope_file = Path(ws) / "scope.md"
     scope_text = ""
     if scope_file.is_file():
         scope_text = scope_file.read_text(encoding="utf-8", errors="replace")[:8000]
+    meth = methodology if isinstance(methodology, dict) else {}
     return {
         "schema_version": 1,
         "stage": {
@@ -668,6 +761,19 @@ def _unit_input_payload(ws: Path, run: dict, manifest: dict, config: dict, prog:
             "module": run["module_id"],
             "version": run["stage_version"],
             "title": (manifest.get("metadata") or {}).get("title", ""),
+        },
+        "methodology": {
+            "name": meth.get("name", ""),
+            "phase": meth.get("phase", ""),
+            "phases": meth.get("phases") or [],
+            "skills": meth.get("skills") or [],
+            "contexts": meth.get("contexts") or [],
+            "instructions": meth.get("instructions", ""),
+            "stop_conditions": meth.get("stop_conditions") or [],
+            "skill_index": str(Path.home() / ".config" / "opencode" / "security" /
+                               "skill-index.md"),
+            "context_index": str(Path.home() / ".config" / "opencode" / "security" /
+                                 "context-index.md"),
         },
         "run_id": run["id"],
         "unit_key": unit["unit_key"],
@@ -692,14 +798,10 @@ def _unit_input_payload(ws: Path, run: dict, manifest: dict, config: dict, prog:
     }
 
 
-def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
-                         prog: dict, unit: dict, stage_inputs: list[dict],
-                         unit_artifact: dict | None, budget: dict, usage: dict,
-                         active_cards: list[dict]) -> dict:
-    command = config.get("command")
-    if not command:
-        return {"status": "blocked", "reason": "no adapter command configured",
-                "artifacts": [], "usage": {}}
+def _adapter_prepare(ws: Path, run: dict, manifest: dict, config: dict, prog: dict,
+                     unit: dict, stage_inputs: list[dict], unit_artifact: dict | None,
+                     budget: dict, usage: dict, active_cards: list[dict],
+                     methodology: dict | None = None) -> tuple[dict | None, dict | None]:
     ex = manifest.get("execution") or {}
     timeout = float(config.get("timeout") or ex.get("time_cap_seconds") or 600.0)
     # respect remaining stage wall budget
@@ -707,7 +809,7 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
         elapsed = float(usage.get("wall_seconds", 0) or 0)
         remain = float(budget["wall_seconds"]) - elapsed
         if remain <= 0:
-            return {"status": "blocked", "reason": "time_cap", "artifacts": [], "usage": {}}
+            return None, {"status": "blocked", "reason": "time_cap", "artifacts": [], "usage": {}}
         timeout = min(timeout, max(1.0, remain))
     unit_dir = pipeline_dir(ws) / "runs" / run["id"] / \
         hashlib.sha1(unit["unit_key"].encode("utf-8")).hexdigest()[:16]
@@ -716,7 +818,7 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
     output_path = unit_dir / "output.json"
     config_path = unit_dir / "config.json"
     payload = _unit_input_payload(ws, run, manifest, config, prog, unit, stage_inputs,
-                                  unit_artifact, budget, usage, active_cards)
+                                  unit_artifact, budget, usage, active_cards, methodology)
     input_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
     if output_path.exists():
@@ -724,6 +826,7 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
             output_path.unlink()
         except OSError:
             pass
+    meth = methodology if isinstance(methodology, dict) else {}
     env = os.environ.copy()
     env.update({
         "VOUCH_WORKSPACE": str(ws),
@@ -736,6 +839,10 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
         "VOUCH_STAGE_OUTPUT": str(output_path),
         "VOUCH_STAGE_CONFIG": str(config_path),
         "VOUCH_STAGE_WORKDIR": str(unit_dir),
+        "VOUCH_STAGE_METHODOLOGY_PHASE": str(meth.get("phase") or ""),
+        "VOUCH_STAGE_METHODOLOGY_SKILLS": ",".join(str(x) for x in (meth.get("skills") or [])),
+        "VOUCH_STAGE_METHODOLOGY_CONTEXTS": ",".join(
+            str(x) for x in (meth.get("contexts") or [])),
         "VOUCH_RATE_RPS": str(((prog.get("profile") or {}).get("rate_limit") or {}).get(
             "requests_per_second", 0)),
         "VOUCH_CONCURRENCY": str(((prog.get("profile") or {}).get("rate_limit") or {}).get(
@@ -744,14 +851,34 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
         "VOUCH_BUDGET_CALLS": str(budget.get("calls", 0)),
         "VOUCH_BUDGET_WALL_SECONDS": str(budget.get("wall_seconds", 0)),
     })
+    return {
+        "unit_dir": unit_dir, "input_path": input_path, "output_path": output_path,
+        "config_path": config_path, "env": env, "timeout": timeout,
+    }, None
+
+
+def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
+                         prog: dict, unit: dict, stage_inputs: list[dict],
+                         unit_artifact: dict | None, budget: dict, usage: dict,
+                         active_cards: list[dict], methodology: dict | None = None) -> dict:
+    command = config.get("command")
+    if not command:
+        return {"status": "blocked", "reason": "no adapter command configured",
+                "artifacts": [], "usage": {}}
+    prepared, err = _adapter_prepare(ws, run, manifest, config, prog, unit, stage_inputs,
+                                     unit_artifact, budget, usage, active_cards, methodology)
+    if err:
+        return err
+    output_path = prepared["output_path"]
     cmd = command if isinstance(command, str) else [str(x) for x in command]
     shell = isinstance(command, str)
     cwd = config.get("cwd") or str(ws)
     try:
-        proc = subprocess.run(cmd, shell=shell, cwd=cwd, env=env, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        proc = subprocess.run(cmd, shell=shell, cwd=cwd, env=prepared["env"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=prepared["timeout"])
     except subprocess.TimeoutExpired:
-        return {"status": "failed", "reason": f"adapter timeout after {timeout}s",
+        return {"status": "failed", "reason": f"adapter timeout after {prepared['timeout']}s",
                 "artifacts": [], "usage": {}}
     except OSError as exc:
         return {"status": "failed", "reason": f"adapter error: {exc}", "artifacts": [], "usage": {}}
@@ -778,6 +905,189 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
         return {"status": "failed", "reason": f"artifact rejected: {exc}",
                 "artifacts": [], "usage": out_usage}
     return {"status": "done", "reason": "", "artifacts": ids, "usage": out_usage}
+
+
+def _parse_opencode_stream(stdout: str) -> dict:
+    """Extract token usage/turns from `opencode-cli run --format json` output."""
+    tokens = 0
+    turns = 0
+    last_error = ""
+    for line in str(stdout or "").splitlines():
+        line = line.strip().lstrip("\ufeff")
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        typ = str(ev.get("type") or "")
+        if typ == "error":
+            err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+            last_error = str(err.get("message") or err.get("type") or
+                             ev.get("message") or "")
+            continue
+        if typ not in ("step_finish", "step-finish", "finish"):
+            continue
+        turns += 1
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+        tok = part.get("tokens") if isinstance(part.get("tokens"), dict) else ev.get("tokens")
+        if isinstance(tok, dict):
+            for key in ("input", "output", "reasoning"):
+                try:
+                    tokens += max(0, int(tok.get(key) or 0))
+                except (TypeError, ValueError):
+                    pass
+    out: dict = {"tokens": tokens, "turns": turns,
+                 "calls": max(turns, 1) if (tokens or turns) else 0}
+    if last_error:
+        out["last_error"] = last_error
+    return out
+
+
+def _agent_prompt(run: dict, manifest: dict, config: dict, methodology: dict,
+                  prepared: dict) -> str:
+    meta = manifest.get("metadata") or {}
+    meth = methodology if isinstance(methodology, dict) else {}
+    skills = [str(s) for s in (meth.get("skills") or [])]
+    contexts = [str(c) for c in (meth.get("contexts") or [])]
+    allowed = ", ".join(stages.emitted_types(manifest)) or "none"
+    lines = [
+        f"You are executing one isolated vouch pipeline stage unit ({run['stage_id']}).",
+        f"Stage: {run['stage_id']} — {meta.get('title', '')} "
+        f"(module {run['module_id']}@{run['stage_version']})",
+    ]
+    if meth.get("name"):
+        lines.append(f"Methodology: {meth['name']}")
+    if meth.get("phase"):
+        lines.append(f"Methodology phase: {meth['phase']}")
+    if skills:
+        lines.append(
+            "Methodology skills (load at most 1-2 matching SKILL.md files from "
+            "methodology.skill_index in the unit payload; follow their steps): "
+            + ", ".join(skills))
+    if contexts:
+        lines.append(f"Engagement contexts: {', '.join(contexts)}")
+    if meth.get("instructions"):
+        lines.append(f"Stage instructions: {meth['instructions']}")
+    stop = [str(x) for x in (meth.get("stop_conditions") or [])]
+    if stop:
+        lines.append("Stop conditions:\n" + "\n".join(f"- {x}" for x in stop))
+    lines.append(
+        f"Read the unit payload first: {prepared['input_path']}\n"
+        "It contains the program profile, scope excerpt, unit artifact, wired upstream "
+        "artifacts (secrets redacted), active technique cards, budget and usage.")
+    lines.append(
+        "Work only inside the pinned scope and this unit. Never touch out-of-scope assets, "
+        "never paste secrets, and never fabricate evidence or findings. Run active commands "
+        "through `vouch boundary exec` and save raw proof under `evidence/`. Set origin/trust "
+        "honestly: observed only for artifacts backed by saved evidence_refs whose sha256 "
+        "matches, derived for analysis over observed data, inferred for hypotheses.")
+    lines.append(
+        f"Write the adapter result JSON to {prepared['output_path']} — this file is mandatory. "
+        "Schema: {\"artifacts\":[{\"type\":\"...\",\"subtype\":\"...\",\"payload\":{...},"
+        "\"dedupe_key\":\"...\",\"origin\":\"observed|derived|inferred\","
+        "\"trust\":\"observed|derived|inferred|human_confirmed\","
+        "\"evidence_refs\":[{\"path\":\"evidence/...\",\"sha256\":\"<64 hex>\","
+        "\"kind\":\"http\"}],\"signal\":{\"score\":0.0,\"reason\":\"...\"}}],"
+        "\"usage\":{\"tokens\":0,\"calls\":0,\"turns\":0}}. "
+        f"Allowed artifact types for this stage: {allowed}. "
+        "Every evidence_ref path must exist in the workspace and match its sha256. "
+        "If nothing is found, still write {\"artifacts\":[]} and say why. "
+        "Do not ask questions; finish the unit within the stage budget.")
+    extra = str(config.get("prompt_extra") or "").strip()
+    if extra:
+        lines.append("Extra operator instructions: " + extra[:2000])
+    return "\n\n".join(lines)
+
+
+def _run_agent_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
+                       prog: dict, unit: dict, stage_inputs: list[dict],
+                       unit_artifact: dict | None, budget: dict, usage: dict,
+                       active_cards: list[dict], methodology: dict | None = None) -> dict:
+    """Run one stage unit as an OpenCode agent (`opencode-cli run`) with methodology."""
+    ex = manifest.get("execution") or {}
+    cli_raw = config.get("cli")
+    if isinstance(cli_raw, (list, tuple)) and cli_raw:
+        base = [str(x) for x in cli_raw]
+    else:
+        cli = str(cli_raw or "").strip().strip('"') or _discover_opencode_cli()
+        if not cli:
+            return {"status": "blocked",
+                    "reason": "OpenCode CLI not found (set OPENCODE_CLI or config.cli)",
+                    "artifacts": [], "usage": {}}
+        base = [cli]
+    prepared, err = _adapter_prepare(ws, run, manifest, config, prog, unit, stage_inputs,
+                                     unit_artifact, budget, usage, active_cards, methodology)
+    if err:
+        return err
+    output_path = prepared["output_path"]
+    agent = str(config.get("agent") or ex.get("agent") or "security-helper")
+    prompt = _agent_prompt(run, manifest, config, methodology or {}, prepared)
+    cmd = base + ["run", "--agent", agent, "--format", "json",
+                  "--title", f"vouch-{run['stage_id']}"]
+    model = str(config.get("model") or "").strip()
+    if model:
+        cmd += ["--model", model]
+    auto = config.get("auto", True)
+    if isinstance(auto, str):
+        auto = auto.strip().lower() not in ("0", "false", "no", "off", "")
+    if auto:
+        cmd += ["--auto"]
+    cmd.append(prompt)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(cmd, cwd=config.get("cwd") or str(ws), env=prepared["env"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=prepared["timeout"],
+                              creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return {"status": "failed",
+                "reason": f"agent timeout after {prepared['timeout']}s",
+                "artifacts": [], "usage": {}}
+    except OSError as exc:
+        return {"status": "failed", "reason": f"agent error: {exc}",
+                "artifacts": [], "usage": {}}
+    parsed = _parse_opencode_stream(proc.stdout)
+    stream_usage = {k: parsed[k] for k in ("tokens", "calls", "turns") if parsed.get(k)}
+    if proc.returncode != 0:
+        detail = parsed.get("last_error") or _tail(proc.stderr) or _tail(proc.stdout)
+        return {"status": "failed",
+                "reason": f"agent exit {proc.returncode}: {detail}"[:400],
+                "artifacts": [], "usage": stream_usage}
+    if not output_path.is_file():
+        return {"status": "failed", "reason": "agent wrote no output file",
+                "artifacts": [], "usage": stream_usage}
+    try:
+        items, out_usage = _parse_adapter_output(
+            output_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, db.VouchError) as exc:
+        return {"status": "failed", "reason": f"invalid agent output: {exc}"[:400],
+                "artifacts": [], "usage": stream_usage}
+    merged_usage = dict(stream_usage)
+    if isinstance(out_usage, dict):
+        for key in ("tokens", "calls", "turns", "knowledge_calls"):
+            if out_usage.get(key) is None:
+                continue
+            try:
+                val = int(out_usage.get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+            if val > int(merged_usage.get(key) or 0):
+                merged_usage[key] = val
+    if merged_usage.get("turns") and not merged_usage.get("calls"):
+        merged_usage["calls"] = merged_usage["turns"]
+    unit_artifact_ids = [unit_artifact["artifact_id"]] if unit_artifact else []
+    try:
+        ids = _emit_adapter_artifacts(
+            con, ws, run, manifest, items, unit_artifact_ids,
+            default_origin=str(config.get("default_origin") or "inferred"),
+            default_trust=str(config.get("default_trust") or "inferred"))
+    except db.VouchError as exc:
+        return {"status": "failed", "reason": f"artifact rejected: {exc}"[:400],
+                "artifacts": [], "usage": merged_usage}
+    return {"status": "done", "reason": "", "artifacts": ids, "usage": merged_usage}
 
 
 def _intel_query_params(env: dict) -> tuple[str, dict] | None:
@@ -862,7 +1172,7 @@ def _run_intel_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
 def _execute_unit(con, ws: Path, run: dict, manifest: dict, entry: dict,
                   config: dict, prog: dict, unit: dict, stage_inputs: list[dict],
                   unit_artifact: dict | None, budget: dict, usage: dict,
-                  active_cards: list[dict]) -> dict:
+                  active_cards: list[dict], methodology: dict | None = None) -> dict:
     ex = manifest.get("execution") or {}
     adapter = str(ex.get("adapter") or "command")
     if config.get("command"):
@@ -871,7 +1181,12 @@ def _execute_unit(con, ws: Path, run: dict, manifest: dict, entry: dict,
         mode = adapter
     if mode == "command":
         return _run_command_adapter(con, ws, run, manifest, config, prog, unit,
-                                    stage_inputs, unit_artifact, budget, usage, active_cards)
+                                    stage_inputs, unit_artifact, budget, usage, active_cards,
+                                    methodology)
+    if mode == "agent":
+        return _run_agent_adapter(con, ws, run, manifest, config, prog, unit,
+                                  stage_inputs, unit_artifact, budget, usage, active_cards,
+                                  methodology)
     if mode == "scope_seed":
         items = _extract_scope_assets(ws)
         try:
@@ -1015,7 +1330,8 @@ def _check_budget(run: dict, budget: dict, usage: dict, *, processed_now: int,
 
 def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
                        prog: dict, *, max_units: int | None = None,
-                       budget_overrides: dict | None = None) -> dict:
+                       budget_overrides: dict | None = None,
+                       pipeline_methodology: dict | None = None) -> dict:
     budget = dict(run.get("budget") or DEFAULT_BUDGET)
     for k, val in (budget_overrides or {}).items():
         if k in budget and val is not None:
@@ -1070,6 +1386,7 @@ def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
     profile = prog.get("profile") or {}
     rps = float(((profile.get("rate_limit") or {}).get("requests_per_second") or 0))
     unit_delay = (1.0 / rps) if rps > 0 else 0.0
+    methodology = _effective_methodology(manifest, entry, pipeline_methodology)
 
     to_run = [u for u in unit_rows if u["status"] in _RETRYABLE_UNITS]
     processed = 0
@@ -1088,7 +1405,8 @@ def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
         before = db.now()
         try:
             res = _execute_unit(con, ws, run, manifest, entry, config, prog, unit,
-                                stage_inputs, unit_artifact, budget, usage, active_cards)
+                                stage_inputs, unit_artifact, budget, usage, active_cards,
+                                methodology)
         except db.VouchError as exc:
             res = {"status": "failed", "reason": str(exc)[:400],
                    "artifacts": [], "usage": {}}
@@ -1406,7 +1724,9 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                     continue
                 run = _execute_stage_run(con, ws, run, manifest, entry, prog,
                                          max_units=max_units,
-                                         budget_overrides=budget_overrides)
+                                         budget_overrides=budget_overrides,
+                                         pipeline_methodology=defn.get("methodology")
+                                         if isinstance(defn, dict) else None)
             else:
                 if standalone:
                     stage_inputs, rel_ids = _resolve_stage_inputs(
@@ -1434,7 +1754,8 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                                         stage_inputs, rel_ids, eff_config, budget, standalone)
                 run = _execute_stage_run(con, ws, run, manifest, entry, prog,
                                          max_units=max_units,
-                                         budget_overrides=budget_overrides)
+                                         budget_overrides=budget_overrides,
+                                         pipeline_methodology=defn.get("methodology"))
             stage_state[stage_id] = {
                 "run_id": run["id"], "release_id": run.get("release_id", ""),
                 "status": run["status"], "pause_reason": run.get("pause_reason", ""),

@@ -17,7 +17,7 @@ Built as a standalone Python (stdlib-only) CLI, inspired by ideas from
 | **Digest + brief** | Long prompts and transcripts burn the context window | `vouch digest` returns a deterministic, byte-capped ledger snapshot (default 4000 bytes); `vouch brief` returns a bounded worker work order (default 3000 bytes: scope excerpt, asset state, top matched skills, stop conditions, strict ≤2000-char return contract); dashboard runs default to digest-mode prompts and auto-log prompt shape |
 | **Todo chain + trace search** | Steps are forgotten; logs are scattered | Durable todos with dependencies (`--after fact:FA1`, `finding:F-1`, `asset:url`) auto-unlock on facts; `log`/`events`/`search` cover events, nodes, findings, assets, todos and lessons |
 | **Lessons loop** | Repeating closed mistakes | Deterministic extraction on finding disposition (confirmed / false_positive / duplicate / fixed), evidence-gated admission, disposition-aware retraction, `off|shadow|inject` modes, nonce-framed injection capped at 8 lessons / 1800 chars |
-| **Modular hunting pipeline** | Linear, stateful hunting leaks context and breaks when stages change | Declarative DAG of reusable stage modules (OSINT → INTEL → DAST → PENTEST or your own) wired by typed artifact ports; each program pins `program_id` + scope snapshot; stage runs are resumable (deterministic units/checkpoints), budgeted, rate-limited, evidence/signal/human gated, and hand off immutable release snapshots; standalone stages can run from exported bundles |
+| **Modular hunting pipeline** | Linear, stateful hunting leaks context and breaks when stages change | Declarative DAG of reusable stage modules with a default **bb-methodology** template (OSINT → JS grab → JS analyze → INTEL → DAST → PENTEST → TRIAGE) or your own, wired by typed artifact ports; each stage injects its methodology phase, skill IDs, instructions and stop conditions into every work unit; each program pins `program_id` + scope snapshot; stage runs are resumable (deterministic units/checkpoints), budgeted, rate-limited, evidence/signal/human gated, and hand off immutable release snapshots; standalone stages can run from exported bundles |
 | **VulnMCP knowledge gateway** | Vulnerability intel/write-up lookups leak target data or flood prompts | Read-only allowlisted VulnMCP MCP calls through a sanitizing, cached, audited gateway + human-approved target-agnostic `technique_card` library |
 
 ## Layout
@@ -183,12 +183,20 @@ vouch brief --workspace <eng> --asset https://target/api/orders/42 `
   full mode = focus verbatim — and record the section shape under lane `security-lead`
   (`prompt_events`), so digest/full prompt composition is observable with `vouch prompt stats`.
 
-### 8. Modular hunting pipeline (OSINT -> DAST -> Pentest)
+### 8. Modular hunting pipeline (bb-methodology default template)
 
 Each engagement workspace is also a pipeline **program**: `vouch pipeline init` pins a random
-`program_id` + `scope.md` snapshot, writes `.vouch/pipeline/pipeline.json` (default stages:
-`osint -> intel -> dast -> pentest`), and refuses to run if `scope.md` changes until
-`vouch pipeline scope-refresh` is run.
+`program_id` + `scope.md` snapshot, writes `.vouch/pipeline/pipeline.json`, and refuses to
+run if `scope.md` changes until `vouch pipeline scope-refresh` is run.
+
+Every `pipeline init` installs the default **`default-web` v2** template derived from the
+`bb-methodology` five-phase flow: `osint -> js-grab -> js-analyze -> intel -> dast -> pentest
+-> triage`. Each built-in stage carries a `methodology` block (`phase`, validated skill IDs from
+`opencode/security/skill-index.md`, `contexts`, `instructions`, `stop_conditions`) that is
+merged into the unit payload and prompt, so the pipeline runs your skills and methodology keep
+being applied on every program. `pipeline init` upgrades an untouched v1 `default-web` file
+automatically (and reports `"upgraded_default": true`), leaves customized definitions alone,
+and `--template <file>` still installs a custom definition.
 
 ```powershell
 vouch pipeline init --workspace <eng> --name "Acme" --rate-rps 5 --concurrency 2 `
@@ -208,20 +216,26 @@ vouch pipeline artifact list|show ...
 ```
 
 **Stage contract** — a stage module is a JSON manifest (`apiVersion: pipeline/v1`,
-`kind: StageModule`). Built-ins: `osint`, `intel`, `dast`, `pentest`; add your own in
-`<ws>/.vouch/pipeline/stages/*.json` or `$VOUCH_STAGES_DIR/*.json`:
+`kind: StageModule`). Built-ins: `osint`, `js-grab`, `js-analyze`, `intel`, `dast`, `pentest`,
+`triage`; add your own in `<ws>/.vouch/pipeline/stages/*.json` or `$VOUCH_STAGES_DIR/*.json`:
 
 - `metadata`: `id`, `version`, `title`, `category`.
 - `inputs`: `[{port, accepts:[artifact types], required}]`; `outputs`: `[{port, emits:[...]}]`
   (every module must emit `coverage`, which flows forward so gaps are visible).
-- `execution`: `adapter` (`command` | `scope_seed` | `vuln_intel`), `unit_source`
-  (`scope` | `asset` | `lead` | `observation` | `input_artifact`), `time_cap_seconds`,
-  `max_units`, `failure`.
+- `execution`: `adapter` (`command` | `agent` | `scope_seed` | `vuln_intel`), `unit_source`
+  (`scope` | `asset` | `lead` | `observation` | `finding` | `input_artifact`),
+  `time_cap_seconds`, `max_units`, `failure`; `agent` stages also take `agent` (default
+  `security-helper`).
 - `promotion`: per-type boundary rules — `always`, `require_evidence_refs` (file must exist inside
   the workspace and match its SHA-256), `require_trust`, `min_signal`, `min_confidence`,
   `human_gate_when` (`always`, `impact>=high`, `confidence<0.7`, `severity>=high`, ...).
 - `ai`: `plane` label + per-stage `budget {tokens, calls, wall_seconds}` (0 = uncapped).
 - `knowledge_access`: `mode`, tool allowlist + query quotas; `rate_limits.inherit_program_profile`.
+- `methodology`: optional `{phase, skills:[skill ids], contexts:[context ids], instructions,
+  stop_conditions:[...]}`; a stage entry can override fields with the same shape, and a
+  pipeline-level `methodology {name, context, phases, skill_index, context_index}` supplies
+  defaults. The effective block is written to unit input under `methodology` and exported as
+  `VOUCH_STAGE_METHODOLOGY_PHASE|SKILLS|CONTEXTS`.
 
 **Artifact + release contract** — immutable typed artifacts (`artifacts` table) carry:
 `schema_version, artifact_id, content_digest, type, subtype, program_id, scope_snapshot, producer,
@@ -248,8 +262,9 @@ template for other programs); `--stage <id>` runs one module standalone with opt
 **Command adapter contract** — `dast`/`pentest` (and any module using the `command` adapter)
 run `config.command` once per work unit with env vars: `VOUCH_WORKSPACE`,
 `VOUCH_STAGE_ID/MODULE/VERSION/RUN_ID/UNIT_KEY`, `VOUCH_STAGE_INPUT` (unit JSON: program profile,
-scope excerpt, `unit_artifact`, `artifacts`, active `technique_cards`, budget/usage),
-`VOUCH_STAGE_OUTPUT`, `VOUCH_STAGE_CONFIG`, `VOUCH_STAGE_WORKDIR`, `VOUCH_RATE_RPS`,
+scope excerpt, `unit_artifact`, `artifacts`, active `technique_cards`, `methodology`, budget/usage),
+`VOUCH_STAGE_OUTPUT`, `VOUCH_STAGE_CONFIG`, `VOUCH_STAGE_WORKDIR`,
+`VOUCH_STAGE_METHODOLOGY_PHASE/SKILLS/CONTEXTS`, `VOUCH_RATE_RPS`,
 `VOUCH_CONCURRENCY`, `VOUCH_BUDGET_TOKENS/CALLS/WALL_SECONDS`. The adapter writes JSON
 `{"artifacts":[{type, payload, dedupe_key?, origin?, trust?, evidence_refs?, signal?, ...}],
 "usage":{tokens, calls, turns, knowledge_calls}}` (or an array/JSONL of artifacts) to
@@ -257,6 +272,18 @@ scope excerpt, `unit_artifact`, `artifacts`, active `technique_cards`, budget/us
 as observed asset artifacts); `intel` defaults to `vuln_intel` (looks up generic
 product/version/CWE/CVE keys via the knowledge gateway and emits advisory `intel` artifacts).
 A stage with no configured command records blocked coverage and completes `completed_with_gaps`.
+
+**Agent adapter contract** — `js-grab`, `js-analyze` and `triage` (any module with
+`execution.adapter: "agent"`) run one OpenCode agent per work unit:
+`opencode-cli run --agent <agent> --format json [--model M] [--auto] --title vouch-<stage> <prompt>`
+from the workspace, with the same `VOUCH_STAGE_*` env and input payload. The CLI is resolved from
+`config.cli`, `VOUCH_OPENCODE_CLI`, `OPENCODE_CLI`, the desktop install paths, or `PATH`; if
+missing the unit records `blocked` coverage. The prompt carries the stage methodology (phase,
+skills, contexts, instructions, stop conditions) and the mandatory output contract
+(`VOUCH_STAGE_OUTPUT` JSON with evidence-hashed artifacts + usage). Token/turn usage is parsed
+from the CLI's JSONL `step_finish` events and merged (max per key) with adapter-reported usage,
+so agent stages obey the same per-stage budgets. `triage` consumes `finding` artifacts from
+`pentest` and emits `decision` artifacts for the 7-question pre-submission gate.
 
 **Resume, budgets and HITL** — work units have deterministic keys and digests; `pipeline resume`
 skips completed units and retries pending/failed/blocked ones (no duplicate re-runs). Budgets cap

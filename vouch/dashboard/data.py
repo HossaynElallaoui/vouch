@@ -476,6 +476,7 @@ def _module_summary(man: dict) -> dict:
         "ai_plane": (man.get("ai") or {}).get("plane", ""),
         "knowledge_access": man.get("knowledge_access") or {},
         "promotion": man.get("promotion") or {},
+        "methodology": man.get("methodology") or {},
     }
 
 
@@ -558,9 +559,7 @@ def pipeline_payload(ws: Path) -> dict:
     validation = None
     try:
         if pfile.is_file():
-            definition = _safe_json(pfile.read_text(encoding="utf-8", errors="replace"), None)
-            if definition is None:
-                raise db.VouchError("installed pipeline.json is not valid JSON")
+            definition = pipeline.load_pipeline_def(ws, registry)
         else:
             definition = stages.default_pipeline()
         validation = stages.validate_pipeline(definition, registry)

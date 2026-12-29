@@ -60,8 +60,19 @@ def test_pipeline(base: Path) -> None:
     prog_id = init["program"]["program_id"]
     show = jrun(pws, plib, "pipeline", "show")
     assert show["program"]["program_id"] == prog_id
-    assert {"osint", "intel", "dast", "pentest"} <= set(show["stage_modules"])
+    assert {"osint", "js-grab", "js-analyze", "intel", "dast", "pentest",
+            "triage"} <= set(show["stage_modules"])
     assert show["pipeline"]["id"] == "default-web"
+    assert show["pipeline"]["version"] == "2"
+    assert show["pipeline"]["methodology"]["name"] == "bb-methodology"
+    assert show["pipeline"]["methodology"]["context"] == "web-app-pentest"
+    assert [s["id"] for s in show["pipeline"]["stages"]] == [
+        "osint", "js-grab", "js-analyze", "intel", "dast", "pentest", "triage"]
+    for mid in ("osint", "js-grab", "js-analyze", "intel", "dast", "pentest", "triage"):
+        meth = show["stage_modules"][mid]["methodology"]
+        assert meth.get("phase") and meth.get("skills"), (mid, meth)
+        assert meth.get("contexts"), (mid, meth)
+    assert init["upgraded_default"] is False
 
     # scope.md drift is refused until scope-refresh
     (pws / "scope.md").write_text(scope_text + "\nAdded later\n", encoding="utf-8")
@@ -74,7 +85,10 @@ def test_pipeline(base: Path) -> None:
     # --- pipeline validation: defaults, missing required port, type mismatch ---
     val = jrun(pws, plib, "pipeline", "validate")
     assert val["validation"]["pipeline_id"] == "default-web"
-    assert val["validation"]["stage_count"] == 4
+    assert val["validation"]["stage_count"] == 7
+    assert val["validation"]["version"] == "2"
+    assert val["validation"]["methodology"] == "bb-methodology"
+    assert all(s["phase"] for s in val["validation"]["stages"])
     bad = {"apiVersion": "pipeline/v1", "id": "bad", "version": "1", "stages": [
         {"id": "pentest", "module": "pentest", "inputs": {}},
         {"id": "osint", "module": "osint", "inputs": {}}]}
@@ -90,6 +104,61 @@ def test_pipeline(base: Path) -> None:
     bad2f.write_text(json.dumps(bad2), encoding="utf-8")
     r = run(pws, plib, "pipeline", "validate", "--file", str(bad2f), expect=1)
     assert "type mismatch" in r.stderr, r.stderr
+    bad3 = {"apiVersion": "pipeline/v1", "id": "bad3", "version": "1",
+            "methodology": {"phases": "not-a-list"},
+            "stages": [{"id": "osint", "module": "osint", "inputs": {}}]}
+    bad3f = base / "pipe-bad3.json"
+    bad3f.write_text(json.dumps(bad3), encoding="utf-8")
+    r = run(pws, plib, "pipeline", "validate", "--file", str(bad3f), expect=1)
+    assert "methodology.phases" in r.stderr, r.stderr
+
+    # --- legacy v1 default-web pipeline is upgraded on init; custom defs are kept ---
+    lws = base / "pipe-legacy"
+    lws.mkdir()
+    (lws / "scope.md").write_text("# Legacy\nIn scope: https://legacy.example.test\n",
+                                  encoding="utf-8")
+    lpdir = lws / ".vouch" / "pipeline"
+    lpdir.mkdir(parents=True, exist_ok=True)
+    legacy_def = {
+        "apiVersion": "pipeline/v1", "id": "default-web", "version": "1",
+        "stages": [
+            {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+            {"id": "intel", "module": "intel", "version": "1.0.0",
+             "inputs": {"sources": [{"from": "osint", "port": "assets"}]}},
+            {"id": "dast", "module": "dast", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                        "knowledge": [{"from": "intel", "port": "intel"}]}},
+            {"id": "pentest", "module": "pentest", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                        "leads": [{"from": "dast", "port": "leads"}],
+                        "knowledge": [{"from": "intel", "port": "intel"}]}},
+        ],
+    }
+    (lpdir / "pipeline.json").write_text(json.dumps(legacy_def), encoding="utf-8")
+    linit = jrun(lws, plib, "pipeline", "init", "--name", "Legacy")
+    assert linit["upgraded_default"] is True
+    assert linit["pipeline"]["version"] == "2"
+    assert len(linit["pipeline"]["stages"]) == 7
+    linit2 = jrun(lws, plib, "pipeline", "init")
+    assert linit2["upgraded_default"] is False
+    assert linit2["pipeline"]["version"] == "2"
+
+    # restored untouched v1 is upgraded on read (e.g. `pipeline show`/`run`)
+    (lpdir / "pipeline.json").write_text(json.dumps(legacy_def), encoding="utf-8")
+    lshow = jrun(lws, plib, "pipeline", "show")
+    assert lshow["pipeline"]["version"] == "2"
+    assert len(lshow["pipeline"]["stages"]) == 7
+
+    # a customized v1 default-web (e.g. stage config) is never overwritten
+    modified_v1 = json.loads(json.dumps(legacy_def))
+    modified_v1["stages"][2]["config"] = {"command": ["echo", "custom"]}
+    (lpdir / "pipeline.json").write_text(json.dumps(modified_v1), encoding="utf-8")
+    mshow = jrun(lws, plib, "pipeline", "show")
+    assert mshow["pipeline"]["version"] == "1"
+    assert len(mshow["pipeline"]["stages"]) == 4
+    minit = jrun(lws, plib, "pipeline", "init")
+    assert minit["upgraded_default"] is False
+    assert minit["pipeline"]["version"] == "1"
 
     # --- custom pluggable stage + command adapters (isolated per-unit scripts) ---
     marker_py = base / "marker_adapter.py"
@@ -189,6 +258,10 @@ def test_pipeline(base: Path) -> None:
     custom_file.write_text(json.dumps(custom_def), encoding="utf-8")
     defined = jrun(pws, plib, "pipeline", "define", str(custom_file))
     assert defined["validation"]["stage_count"] == 3
+    # re-running init keeps a customized pipeline definition instead of overwriting it
+    reinit = jrun(pws, plib, "pipeline", "init")
+    assert reinit["pipeline"]["id"] == "custom-web"
+    assert reinit["upgraded_default"] is False
 
     # --- max_units pause/resume + idempotent units (no re-runs) ---
     r1 = jrun(pws, plib, "pipeline", "run", "--max-units", "1")
@@ -343,6 +416,120 @@ def test_pipeline(base: Path) -> None:
     assert len((sws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 4
     srel = jrun(sws, plib, "pipeline", "release", "show", sst["release_id"])
     assert len([a for a in srel["artifacts"] if a["type"] == "lead"]) == 4
+
+    # --- agent adapter: methodology-informed prompt, JSONL usage, typed output ---
+    aws = base / "pipe-agent"
+    aws.mkdir()
+    (aws / "scope.md").write_text("# Agent Program\nIn scope: https://agent.example.test\n",
+                                  encoding="utf-8")
+    jrun(aws, plib, "pipeline", "init", "--rate-rps", "1000")
+    adir = aws / ".vouch" / "pipeline" / "stages"
+    adir.mkdir(parents=True, exist_ok=True)
+    agent_cli_py = base / "fake_opencode_cli.py"
+    agent_cli_py.write_text(
+        "import hashlib, json, os, sys\n"
+        "from pathlib import Path\n"
+        "ws = Path(os.environ['VOUCH_WORKSPACE'])\n"
+        "inp = json.loads(Path(os.environ['VOUCH_STAGE_INPUT']).read_text(encoding='utf-8'))\n"
+        "unit = inp['unit_artifact']\n"
+        "val = unit['payload']['value']\n"
+        "audit = {\n"
+        "  'argv': sys.argv[1:],\n"
+        "  'methodology': inp.get('methodology'),\n"
+        "  'env_phase': os.environ.get('VOUCH_STAGE_METHODOLOGY_PHASE', ''),\n"
+        "  'env_skills': os.environ.get('VOUCH_STAGE_METHODOLOGY_SKILLS', ''),\n"
+        "  'env_contexts': os.environ.get('VOUCH_STAGE_METHODOLOGY_CONTEXTS', ''),\n"
+        "}\n"
+        "(ws / 'agent-audit.json').write_text(json.dumps(audit), encoding='utf-8')\n"
+        "safe = hashlib.sha1(val.encode('utf-8')).hexdigest()[:12]\n"
+        "ev = ws / 'evidence' / ('agent-' + safe + '.txt')\n"
+        "ev.parent.mkdir(parents=True, exist_ok=True)\n"
+        "ev.write_text('agent probe ' + val, encoding='utf-8')\n"
+        "sha = hashlib.sha256(ev.read_bytes()).hexdigest()\n"
+        "res = {'artifacts': [{\n"
+        "  'type': 'lead', 'subtype': 'js-endpoint',\n"
+        "  'payload': {'class': 'js', 'target': val, 'severity': 'medium',\n"
+        "              'confidence': 0.7},\n"
+        "  'dedupe_key': 'agent:' + val, 'origin': 'inferred', 'trust': 'inferred',\n"
+        "  'evidence_refs': [{'path': 'evidence/agent-' + safe + '.txt',\n"
+        "                     'sha256': sha, 'kind': 'probe'}],\n"
+        "  'signal': {'score': 0.7}}],\n"
+        " 'usage': {'tokens': 3, 'calls': 1}}\n"
+        "Path(os.environ['VOUCH_STAGE_OUTPUT']).write_text(json.dumps(res), encoding='utf-8')\n"
+        "print(json.dumps({'type': 'step_finish', 'part': {'tokens': {\n"
+        "    'input': 10, 'output': 5, 'reasoning': 1}}}), flush=True)\n",
+        encoding="utf-8")
+    agent_manifest = {
+        "apiVersion": "pipeline/v1", "kind": "StageModule",
+        "metadata": {"id": "agentmark", "version": "1.0.0",
+                     "title": "Agent adapter test stage", "category": "test"},
+        "inputs": [{"port": "targets", "accepts": ["asset"], "required": True}],
+        "outputs": [{"port": "leads", "emits": ["lead"]},
+                    {"port": "coverage", "emits": ["coverage"]}],
+        "execution": {"adapter": "agent", "agent": "security-helper",
+                      "unit_source": "asset", "time_cap_seconds": 30,
+                      "max_units": 0},
+        "promotion": {"lead": {"require_evidence_refs": True, "min_signal": 0.5},
+                      "coverage": {"always": True}},
+        "ai": {"plane": "extract_and_rank",
+               "budget": {"tokens": 10000, "calls": 20, "wall_seconds": 60}},
+        "knowledge_access": {"mode": "none"},
+        "methodology": {
+            "phase": "2. Mapping & analysis — agent test",
+            "skills": ["web2-recon", "js-analyzer"],
+            "contexts": ["web-app-pentest"],
+            "instructions": "Use the injected methodology.",
+            "stop_conditions": ["one pass only"],
+        },
+    }
+    (adir / "agentmark.json").write_text(json.dumps(agent_manifest), encoding="utf-8")
+    agent_def = {
+        "apiVersion": "pipeline/v1", "id": "agent-web", "version": "1",
+        "methodology": {"name": "bb-methodology", "context": "web-app-pentest",
+                        "phases": ["0-1 Recon", "2 Mapping"]},
+        "stages": [
+            {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+            {"id": "agentmark", "module": "agentmark", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}]},
+             "config": {"cli": [sys.executable, str(agent_cli_py)],
+                        "agent": "security-helper", "auto": False}},
+        ],
+    }
+    adef = base / "agent-pipeline.json"
+    adef.write_text(json.dumps(agent_def), encoding="utf-8")
+    jrun(aws, plib, "pipeline", "define", str(adef))
+    ar = jrun(aws, plib, "pipeline", "run")
+    assert ar["status"] == "completed", ar
+    ast = {s["stage_id"]: s for s in ar["stages"]}
+    astage = ast["agentmark"]
+    assert astage["status"] == "completed", astage
+    assert astage["units"].get("done") == 1, astage["units"]
+    assert astage["usage"].get("tokens") == 16, astage["usage"]
+    assert astage["usage"].get("turns") == 1, astage["usage"]
+    assert astage["usage"].get("calls") == 1, astage["usage"]
+    audit = json.loads((aws / "agent-audit.json").read_text(encoding="utf-8"))
+    assert audit["argv"][:5] == ["run", "--agent", "security-helper", "--format", "json"]
+    assert "--auto" not in audit["argv"]
+    prompt = audit["argv"][-1]
+    assert "Methodology: bb-methodology" in prompt
+    assert "Methodology phase: 2. Mapping & analysis — agent test" in prompt
+    assert "web2-recon, js-analyzer" in prompt
+    assert "Engagement contexts: web-app-pentest" in prompt
+    assert "Stop conditions:" in prompt and "one pass only" in prompt
+    ameth = audit["methodology"]
+    assert ameth["name"] == "bb-methodology"
+    assert ameth["phase"] == "2. Mapping & analysis — agent test"
+    assert ameth["phases"] == ["0-1 Recon", "2 Mapping"]
+    assert ameth["skills"] == ["web2-recon", "js-analyzer"]
+    assert ameth["contexts"] == ["web-app-pentest"]
+    assert ameth["skill_index"].replace("\\", "/").endswith("/security/skill-index.md")
+    assert audit["env_phase"] == ameth["phase"]
+    assert audit["env_skills"] == "web2-recon,js-analyzer"
+    assert audit["env_contexts"] == "web-app-pentest"
+    aleads = jrun(aws, plib, "pipeline", "artifact", "list", "--type", "lead")["artifacts"]
+    assert len(aleads) == 1, aleads
+    arel = jrun(aws, plib, "pipeline", "release", "show", astage["release_id"])
+    assert len([a for a in arel["artifacts"] if a["type"] == "lead"]) == 1
 
     # --- VulnMCP knowledge gateway: sanitization, cache, read-only, cards ---
     klib = base / "pipe-knowledge-library.db"

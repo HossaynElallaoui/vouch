@@ -2668,7 +2668,7 @@
       const hint = $("#pipeline-banner-hint");
       if (hint) {
         hint.textContent = p.scope_present
-          ? "Pin the program identity + scope snapshot to start isolated OSINT → INTEL → DAST → PENTEST stages."
+          ? "Pin the program identity + scope snapshot to start the default bb-methodology pipeline (OSINT → JS grab → JS analyze → Intel → DAST → Pentest → Triage)."
           : "scope.md is missing — record authorization/scope in scope.md first, then initialize the pipeline program.";
       }
     }
@@ -2716,9 +2716,15 @@
           return `${port} ← ${arr.map(w => `${w.from}.${w.port}`).join(", ") || "—"}`;
         }).join(" · ") || "no wired inputs (scope-driven)";
         const outs = mod ? (mod.outputs || []).map(o => o.port).join(", ") : "";
+        const meth = (mod && mod.methodology) || {};
+        const skills = (meth.skills || []).join(", ");
+        const methLine = meth.phase || skills
+          ? `<div class="pipeline-stage-wire">methodology: ${esc(meth.phase || "—")}${skills ? ` · skills: ${esc(skills)}` : ""}${meth.contexts && meth.contexts.length ? ` · contexts: ${esc(meth.contexts.join(", "))}` : ""}</div>`
+          : "";
         return `<div class="pipeline-stage-row">
           <div class="pipeline-stage-head"><span class="pill pill-cyan">${idx + 1}</span><span class="pipeline-stage-name">${esc(st.id)}</span><span class="pill pill-muted">${esc(st.module)}@${esc(st.version || (mod && mod.version) || "?")}</span>${mod && mod.adapter ? `<span class="pill pill-muted">${esc(mod.adapter)}</span>` : ""}${mod && mod.unit_source ? `<span class="pill pill-muted">units: ${esc(mod.unit_source)}</span>` : ""}</div>
           <div class="pipeline-stage-wire">inputs: ${esc(wires)}${outs ? ` · outputs: ${esc(outs)}` : ""}</div>
+          ${methLine}
         </div>`;
       }).join(""));
     }
@@ -2727,7 +2733,10 @@
       const b = m.budget || {};
       const ins = (m.inputs || []).map(i => `${i.port}[${(i.accepts || []).join("|")}]${i.required === false ? "?" : ""}`).join(", ") || "none";
       const outs = (m.outputs || []).map(o => o.port).join(", ") || "none";
-      return `<div class="pipeline-module"><div class="pipeline-module-head"><span class="pipeline-module-name mono">${esc(m.id)}@${esc(m.version)}</span><span class="hint">${esc(m.title || "")}</span></div><div class="pipeline-module-meta">adapter ${esc(m.adapter || "?")} · units ${esc(m.unit_source || "?")} · ${esc(m.category || "stage")} · ai ${esc(m.ai_plane || "none")} · budget ${esc(b.tokens || 0)} tok / ${esc(b.calls || 0)} calls / ${esc(b.wall_seconds || 0)}s<br>in: ${esc(ins)} → out: ${esc(outs)}</div></div>`;
+      const mm = m.methodology || {};
+      const mSkills = (mm.skills || []).join(", ");
+      const metaLine = mm.phase ? `<br>methodology: ${esc(mm.phase)}${mSkills ? ` · skills: ${esc(mSkills)}` : ""}` : "";
+      return `<div class="pipeline-module"><div class="pipeline-module-head"><span class="pipeline-module-name mono">${esc(m.id)}@${esc(m.version)}</span><span class="hint">${esc(m.title || "")}</span></div><div class="pipeline-module-meta">adapter ${esc(m.adapter || "?")} · units ${esc(m.unit_source || "?")} · ${esc(m.category || "stage")} · ai ${esc(m.ai_plane || "none")} · budget ${esc(b.tokens || 0)} tok / ${esc(b.calls || 0)} calls / ${esc(b.wall_seconds || 0)}s<br>in: ${esc(ins)} → out: ${esc(outs)}${metaLine}</div></div>`;
     }).join(""));
 
     // pending human decisions

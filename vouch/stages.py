@@ -8,8 +8,12 @@ artifact ports.  Stage modules declare:
   * AI policy (plane, tier, budget) and rate-limit inheritance
   * optional knowledge access (VulnMCP gateway allowlist/quota)
 
-Built-in modules: osint, intel, dast, pentest.  Additional modules are loaded
-from `<workspace>/.vouch/pipeline/stages/*.json` or `$VOUCH_STAGES_DIR/*.json`
+Built-in modules: osint, js-grab, js-analyze, intel, dast, pentest, triage.
+Each built-in carries a `methodology` block (phase, skill ids from the local
+skill index, instructions, stop conditions) derived from the bb-methodology
+five-phase bug-bounty flow; `default_pipeline()` wires them into the default
+web template.  Additional modules are loaded from
+`<workspace>/.vouch/pipeline/stages/*.json` or `$VOUCH_STAGES_DIR/*.json`
 (reusable across programs; copy the JSON to reuse a stage elsewhere).
 """
 
@@ -78,6 +82,21 @@ BUILTIN_STAGES: dict[str, dict] = {
         "ai": {"plane": "none", "budget": {"tokens": 0, "calls": 0, "wall_seconds": 600}},
         "knowledge_access": {"mode": "none"},
         "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "0-1. Session start + Recon",
+            "skills": ["bb-methodology", "bug-bounty", "web2-recon", "osint-recon",
+                       "conducting-external-reconnaissance-with-osint",
+                       "performing-subdomain-enumeration-with-subfinder"],
+            "contexts": ["web-app-pentest"],
+            "instructions": (
+                "Read scope.md before anything active. Run passive/attack-surface recon: "
+                "subdomain enumeration, live-host resolution, historical URLs, tech fingerprints. "
+                "Emit in-scope assets with provenance, evidence-backed observations, and leads for "
+                "takeover/exposure signals. Never touch out-of-scope assets."),
+            "stop_conditions": [
+                "5-minute rule: move on if probing yields nothing new",
+                "stop shallow recon spirals; respect stage budget"],
+        },
     },
     "intel": {
         "apiVersion": "pipeline/v1",
@@ -117,6 +136,127 @@ BUILTIN_STAGES: dict[str, dict] = {
             "queries": {"max_per_stage": 20, "max_per_unit": 3, "max_records": 20},
         },
         "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "2.5 Enrichment (advisory)",
+            "skills": ["vuln-diagnose", "cvss-scorer"],
+            "contexts": ["web-app-pentest"],
+            "instructions": (
+                "Enrich assets/leads that expose generic product/version/CWE/CVE keys with "
+                "read-only VulnMCP intel (KEV, sightings, bundles, comments, classifications). "
+                "Emit advisory intel artifacts with citations. Never send target hostnames/URLs; "
+                "intel never satisfies the evidence gate."),
+            "stop_conditions": [
+                "cache hit or no product/version/CWE/CVE key -> stop",
+                "advisory only: never promote intel as a finding"],
+        },
+    },
+    "js-grab": {
+        "apiVersion": "pipeline/v1",
+        "kind": "StageModule",
+        "metadata": {
+            "id": "js-grab",
+            "version": "1.0.0",
+            "title": "JavaScript grabbing & crawl mapping",
+            "category": "mapping",
+        },
+        "inputs": [
+            {"port": "targets", "accepts": ["asset"], "required": True},
+        ],
+        "outputs": [
+            {"port": "js", "emits": ["asset"]},
+            {"port": "observations", "emits": ["observation"]},
+            {"port": "coverage", "emits": ["coverage"]},
+            {"port": "requests", "emits": ["request"]},
+        ],
+        "config": {"defaults": {"default_origin": "observed",
+                                "default_trust": "observed"}},
+        "execution": {
+            "adapter": "agent",
+            "agent": "security-helper",
+            "unit_source": "asset",
+            "failure": "partial_release",
+            "time_cap_seconds": 900,
+            "max_units": 0,
+        },
+        "promotion": {
+            "asset": {"require_trust": ["observed", "derived", "human_confirmed"]},
+            "observation": {"require_evidence_refs": True},
+            "coverage": {"always": True},
+            "request": {"always": True},
+        },
+        "ai": {"plane": "collect_and_extract",
+               "budget": {"tokens": 60000, "calls": 30, "wall_seconds": 900}},
+        "knowledge_access": {"mode": "none"},
+        "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "2. Mapping & analysis — JS grabbing",
+            "skills": ["web2-recon", "js-analyzer", "bb-methodology"],
+            "contexts": ["web-app-pentest"],
+            "instructions": (
+                "Crawl live hosts and historical URL sources for JavaScript bundles (HTML script "
+                "tags, webpack chunks, source maps, inline scripts) per js-analyzer Phase 1 and "
+                "web2-recon URL crawl. Save raw output as evidence; emit JS bundle assets "
+                "(subtype 'js' with url) and observations for js-analyze."),
+            "stop_conditions": [
+                "no new JS bundles after one crawl pass",
+                "respect rate limits; cap work by stage budget"],
+        },
+    },
+    "js-analyze": {
+        "apiVersion": "pipeline/v1",
+        "kind": "StageModule",
+        "metadata": {
+            "id": "js-analyze",
+            "version": "1.0.0",
+            "title": "JavaScript analysis (endpoints, secrets, DOM sinks)",
+            "category": "mapping",
+        },
+        "inputs": [
+            {"port": "js", "accepts": ["asset"], "required": True},
+            {"port": "knowledge", "accepts": ["intel", "technique_card"], "required": False},
+        ],
+        "outputs": [
+            {"port": "assets", "emits": ["asset"]},
+            {"port": "observations", "emits": ["observation"]},
+            {"port": "leads", "emits": ["lead"]},
+            {"port": "coverage", "emits": ["coverage"]},
+            {"port": "requests", "emits": ["request"]},
+        ],
+        "config": {"defaults": {"default_origin": "observed",
+                                "default_trust": "observed"}},
+        "execution": {
+            "adapter": "agent",
+            "agent": "security-helper",
+            "unit_source": "asset",
+            "failure": "partial_release",
+            "time_cap_seconds": 900,
+            "max_units": 0,
+        },
+        "promotion": {
+            "asset": {"require_trust": ["observed", "derived", "human_confirmed"]},
+            "observation": {"require_evidence_refs": True},
+            "lead": {"require_evidence_refs": True, "min_signal": 0.5,
+                     "human_gate_when": ["impact>=high", "confidence<0.7"]},
+            "coverage": {"always": True},
+            "request": {"always": True},
+        },
+        "ai": {"plane": "extract_and_rank",
+               "budget": {"tokens": 120000, "calls": 60, "wall_seconds": 900}},
+        "knowledge_access": {"mode": "cards_and_lookup_by_ref", "tools": _KNOWLEDGE_TOOLS},
+        "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "2. Mapping & analysis — JS analysis",
+            "skills": ["js-analyzer", "secrets-audit", "prototype-pollution", "web2-vuln-classes"],
+            "contexts": ["web-app-pentest"],
+            "instructions": (
+                "Analyze every JS bundle from js-grab per js-analyzer: extract API routes, hidden "
+                "parameters, source maps, hardcoded secrets/keys (exploitation proof required), "
+                "DOM XSS sinks, postMessage handlers, prototype pollution and client-side authz. "
+                "Emit endpoint assets, evidence-bound observations and prioritized leads."),
+            "stop_conditions": [
+                "secret without access proof -> lead only, never a confirmed finding",
+                "no new endpoints/secrets after one analysis pass -> stop"],
+        },
     },
     "dast": {
         "apiVersion": "pipeline/v1",
@@ -156,6 +296,21 @@ BUILTIN_STAGES: dict[str, dict] = {
                "budget": {"tokens": 120000, "calls": 60, "wall_seconds": 900}},
         "knowledge_access": {"mode": "cards_and_lookup_by_ref", "tools": _KNOWLEDGE_TOOLS},
         "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "3. Vulnerability discovery — automated surface testing",
+            "skills": ["web2-vuln-classes", "api-audit", "conducting-api-security-testing",
+                       "testing-api-security-with-owasp-top-10", "graphql-audit", "vuln-diagnose"],
+            "contexts": ["web-app-pentest", "burp-mcp"],
+            "instructions": (
+                "Use in-scope assets and JS-mapped endpoints for focused surface testing: "
+                "endpoint/parameter discovery, auth/session checks, baseline-diff probing for "
+                "IDOR/BOLA, auth bypass, injection, CORS, GraphQL. Report anomalies as "
+                "evidence-bound leads; record blocked/skipped coverage. Prefer signal over flood; "
+                "respect scope and program rate limits."),
+            "stop_conditions": [
+                "5-minute rule per target",
+                "no auto-confirm: leads need evidence + human gate"],
+        },
     },
     "pentest": {
         "apiVersion": "pipeline/v1",
@@ -198,13 +353,100 @@ BUILTIN_STAGES: dict[str, dict] = {
                "budget": {"tokens": 200000, "calls": 80, "wall_seconds": 1800}},
         "knowledge_access": {"mode": "lookup_by_ref", "tools": _KNOWLEDGE_TOOLS},
         "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "3-4. Vulnerability discovery + Prove & escalate",
+            "skills": ["bb-methodology", "bug-bounty", "web2-vuln-classes",
+                       "exploiting-idor-vulnerabilities",
+                       "testing-api-for-broken-object-level-authorization",
+                       "auth-bypass", "xss", "ssrf", "sqli", "graphql-audit",
+                       "testing-for-xss-vulnerabilities", "testing-jwt-token-security",
+                       "cors", "exploiting-sql-injection-vulnerabilities",
+                       "performing-ssrf-vulnerability-exploitation"],
+            "contexts": ["web-app-pentest", "burp-mcp"],
+            "instructions": (
+                "Pick 1-2 vuln classes per lead (Daily Discipline), go deep, prove impact with "
+                "real requests, and build chains (A->B) when relevant. Use two sessions for "
+                "IDOR/BOLA. Bind verbatim quotes from saved evidence; kill theoretical bugs fast; "
+                "findings hit the human promotion gate."),
+            "stop_conditions": [
+                "theoretical bug with no proven impact -> kill",
+                "one-hour rule: switch context if stuck; follow the strongest lead"],
+        },
+    },
+    "triage": {
+        "apiVersion": "pipeline/v1",
+        "kind": "StageModule",
+        "metadata": {
+            "id": "triage",
+            "version": "1.0.0",
+            "title": "Pre-submission triage gate (7 questions)",
+            "category": "validation",
+        },
+        "inputs": [
+            {"port": "findings", "accepts": ["finding"], "required": True},
+            {"port": "evidence", "accepts": ["observation"], "required": False},
+        ],
+        "outputs": [
+            {"port": "decisions", "emits": ["decision"]},
+            {"port": "coverage", "emits": ["coverage"]},
+            {"port": "requests", "emits": ["request"]},
+        ],
+        "config": {"defaults": {"default_origin": "derived",
+                                "default_trust": "derived"}},
+        "execution": {
+            "adapter": "agent",
+            "agent": "security-helper",
+            "unit_source": "finding",
+            "failure": "partial_release",
+            "time_cap_seconds": 600,
+            "max_units": 0,
+        },
+        "promotion": {
+            "decision": {"require_trust": ["observed", "derived", "human_confirmed"]},
+            "coverage": {"always": True},
+            "request": {"always": True},
+        },
+        "ai": {"plane": "validate_and_write",
+               "budget": {"tokens": 60000, "calls": 30, "wall_seconds": 600}},
+        "knowledge_access": {"mode": "none"},
+        "rate_limits": {"inherit_program_profile": True},
+        "methodology": {
+            "phase": "5. Validate & report — pre-submission triage",
+            "skills": ["bug-bounty", "bb-methodology", "bugbounty-reporter",
+                       "finding-writer", "cvss-scorer", "risk-assessor"],
+            "contexts": ["web-app-pentest"],
+            "instructions": (
+                "Apply the 7-question pre-submission triage gate (/triage) to each finding: "
+                "reproducible now with a real request, accepted impact, in scope, no privileged "
+                "access needed, not already known, impact proven, not excluded? Emit decision "
+                "artifacts (payload: finding_id, verdict GO|KILL|DOWNGRADE, questions map, "
+                "rationale, cvss when GO) with evidence refs; for GO, draft CVSS 4.0 severity "
+                "and report-ready text."),
+            "stop_conditions": [
+                "any NO answer -> KILL or DOWNGRADE with the failing question",
+                "do not promote findings from this stage"],
+        },
     },
 }
 
 DEFAULT_PIPELINE = {
     "apiVersion": "pipeline/v1",
     "id": "default-web",
-    "version": "1",
+    "version": "2",
+    "methodology": {
+        "name": "bb-methodology",
+        "context": "web-app-pentest",
+        "phases": [
+            "0-1 Session start + Recon (osint)",
+            "2 Mapping & analysis (js-grab -> js-analyze)",
+            "2.5 Enrichment (intel)",
+            "3 Vulnerability discovery (dast)",
+            "3-4 Prove & escalate (pentest)",
+            "5 Validate & report (triage)",
+        ],
+        "skill_index": "skill-index.md",
+        "context_index": "context-index.md",
+    },
     "stages": [
         {
             "id": "osint",
@@ -213,11 +455,31 @@ DEFAULT_PIPELINE = {
             "inputs": {},
         },
         {
+            "id": "js-grab",
+            "module": "js-grab",
+            "version": "1.0.0",
+            "inputs": {
+                "targets": [{"from": "osint", "port": "assets"}],
+            },
+        },
+        {
+            "id": "js-analyze",
+            "module": "js-analyze",
+            "version": "1.0.0",
+            "inputs": {
+                "js": [{"from": "js-grab", "port": "js"}],
+            },
+        },
+        {
             "id": "intel",
             "module": "intel",
             "version": "1.0.0",
             "inputs": {
-                "sources": [{"from": "osint", "port": "assets"}],
+                "sources": [
+                    {"from": "osint", "port": "assets"},
+                    {"from": "js-analyze", "port": "assets"},
+                    {"from": "js-analyze", "port": "leads"},
+                ],
             },
         },
         {
@@ -225,7 +487,10 @@ DEFAULT_PIPELINE = {
             "module": "dast",
             "version": "1.0.0",
             "inputs": {
-                "targets": [{"from": "osint", "port": "assets"}],
+                "targets": [
+                    {"from": "osint", "port": "assets"},
+                    {"from": "js-analyze", "port": "assets"},
+                ],
                 "knowledge": [{"from": "intel", "port": "intel"}],
             },
         },
@@ -234,9 +499,25 @@ DEFAULT_PIPELINE = {
             "module": "pentest",
             "version": "1.0.0",
             "inputs": {
-                "targets": [{"from": "osint", "port": "assets"}],
-                "leads": [{"from": "dast", "port": "leads"}],
+                "targets": [
+                    {"from": "osint", "port": "assets"},
+                    {"from": "js-analyze", "port": "assets"},
+                ],
+                "leads": [
+                    {"from": "dast", "port": "leads"},
+                    {"from": "js-analyze", "port": "leads"},
+                ],
                 "knowledge": [{"from": "intel", "port": "intel"}],
+                "observations": [{"from": "dast", "port": "observations"}],
+            },
+        },
+        {
+            "id": "triage",
+            "module": "triage",
+            "version": "1.0.0",
+            "inputs": {
+                "findings": [{"from": "pentest", "port": "findings"}],
+                "evidence": [{"from": "dast", "port": "observations"}],
             },
         },
     ],
@@ -300,6 +581,14 @@ def validate_manifest(man: dict) -> dict:
     ex = man.get("execution")
     if not isinstance(ex, dict) or not str(ex.get("adapter") or "").strip():
         raise db.VouchError(f"stage {sid}: execution.adapter is required")
+    meth = man.get("methodology")
+    if meth is not None:
+        if not isinstance(meth, dict):
+            raise db.VouchError(f"stage {sid}: methodology must be an object")
+        skills = meth.get("skills")
+        if skills is not None and (not isinstance(skills, list) or
+                                   any(not isinstance(s, str) for s in skills)):
+            raise db.VouchError(f"stage {sid}: methodology.skills must be a list of skill ids")
     return man
 
 
@@ -382,6 +671,17 @@ def validate_pipeline(defn: dict, registry: dict[str, dict]) -> dict:
     stages = defn.get("stages")
     if not isinstance(stages, list) or not stages:
         raise db.VouchError("pipeline definition needs a non-empty stages list")
+    plan = defn.get("methodology")
+    if plan is not None:
+        if not isinstance(plan, dict):
+            raise db.VouchError("pipeline methodology must be an object")
+        phases = plan.get("phases")
+        if phases is not None and (not isinstance(phases, list) or
+                                   any(not isinstance(p, str) for p in phases)):
+            raise db.VouchError("pipeline methodology.phases must be a list of strings")
+        for key in ("name", "context", "skill_index", "context_index"):
+            if plan.get(key) is not None and not isinstance(plan.get(key), str):
+                raise db.VouchError(f"pipeline methodology.{key} must be a string")
     seen_ids: set[str] = set()
     stage_index: dict[str, int] = {}
     stage_manifests: list[dict] = []
@@ -456,11 +756,13 @@ def validate_pipeline(defn: dict, registry: dict[str, dict]) -> dict:
         "pipeline_id": pid,
         "version": str(defn.get("version") or ""),
         "stage_count": len(stages),
+        "methodology": (plan or {}).get("name", "") if isinstance(plan, dict) else "",
         "stages": [
             {
                 "id": e["id"],
                 "module": e["module"],
                 "version": str((stage_manifests[i].get("metadata") or {}).get("version")),
+                "phase": str((stage_manifests[i].get("methodology") or {}).get("phase") or ""),
                 "outputs": [p["port"] for p in (stage_manifests[i].get("outputs") or [])],
             }
             for i, e in enumerate(stages)

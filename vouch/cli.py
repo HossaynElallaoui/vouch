@@ -687,6 +687,7 @@ def cmd_pipeline_show(args) -> int:
                 "ai_plane": (man.get("ai") or {}).get("plane", ""),
                 "knowledge_access": man.get("knowledge_access") or {},
                 "promotion": man.get("promotion") or {},
+                "methodology": man.get("methodology") or {},
             }
     finally:
         con.close()
