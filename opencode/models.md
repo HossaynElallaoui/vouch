@@ -1,6 +1,6 @@
 # Models
 
-Model inventory generated from the local `opencode.jsonc` and the live `opencode models` catalog on 2026-12-29. **No API keys are stored here** — set the environment variable listed for each provider (or add the key to your own `~/.config/opencode/opencode.jsonc`). Machine-readable copy: [`models.json`](models.json).
+Model inventory generated from the local `opencode.jsonc` and the live `opencode models` catalog on 2026-12-30. **No API keys are stored here** — set the environment variable listed for each provider (or add the key to your own `~/.config/opencode/opencode.jsonc`). Machine-readable copy: [`models.json`](models.json).
 
 ## Model tiering (agents)
 
@@ -17,13 +17,14 @@ Model inventory generated from the local `opencode.jsonc` and the live `opencode
 |---|---|---|---|---|
 | `exosai` | ExosAI | 78 | 14 | opencode.jsonc + live |
 | `exosai-glm` | ExosAI (GLM 5.3 Flash Abliterated Free) | 1 | 1 | opencode.jsonc + live |
+| `meta` | Meta AI | 6 | 0 | opencode.jsonc + live |
 | `openrouter` | OpenRouter | 354 | 13 | live catalog (built-in/ambient) |
 | `openrouter-deepseek` | OpenRouter (DeepSeek) | 12 | 0 | opencode.jsonc + live |
 | `sybil` | Sybil Hub | 71 | 0 | opencode.jsonc + live |
 | `tokenrouter` | TokenRouter | 132 | 2 | opencode.jsonc + live |
 | `opencode` | OpenCode (built-in) | 9 | 9 | live catalog (built-in) |
 
-Total live catalog: **657** models (**39** free incl. built-ins); configured in `opencode.jsonc`: **212** models across 5 providers.
+Total live catalog: **663** models (**39** free incl. built-ins); configured in `opencode.jsonc`: **218** models across 6 providers.
 
 ## Built-in `opencode/*` free models
 
@@ -152,6 +153,19 @@ Base URL: `https://api.exosai.tech/v1` · env: `EXOSAI_GLM_API_KEY`
 **All models (1):**
 
 - `exosai-glm/glm-5.3-flash-abliterated:free` — GLM 5.3 Flash Abliterated (Free)
+
+### `meta` — Meta AI (6 models, 0 free)
+
+Base URL: `https://api.meta.ai/v1` · env: `META_AI_API_KEY`
+
+**All models (6):**
+
+- `meta/muse-ember-1.0` — Muse Ember
+- `meta/muse-ember-1.1` — Muse Ember 1.1
+- `meta/muse-spark-1.1` — Muse Spark 1.1
+- `meta/muse-spark-1.2` — Muse Spark 1.2
+- `meta/muse-spark-1.3` — Muse Spark 1.3
+- `meta/muse-wonder-1.0` — Muse Wonder
 
 ### `openrouter` — OpenRouter (354 models, 13 free)
 

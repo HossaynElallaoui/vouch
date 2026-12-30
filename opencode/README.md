@@ -16,7 +16,7 @@ Rifteo contexts/skills and helper scripts.
 | `external/rifteo-skills/` | Clone of [Rifteo/skills](https://github.com/Rifteo/skills) (39 extra skills). |
 | `external/rifteo-contexts/` | Clone of [Rifteo/contexts](https://github.com/Rifteo/contexts) (5 engagement contexts: web app, AD, cloud, code audit, Burp MCP). |
 | `security/` | `skill-index.md` + `context-index.md` (grep-able indexes), `helper-reference.md` (WSL/Caido/free-intel details), `rebuild-index.py`, `update.ps1`, `update-all.ps1`, `new-engagement.ps1`. |
-| `models.md` / `models.json` | Current model inventory generated from the local `opencode.jsonc` and the live `opencode models` catalog **without API keys**: configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI, ExosAI GLM 5.3 Flash Abliterated Free, Sybil) and their 212 models, the full live model picker catalog (657 models, 39 free — built-in `opencode/*`, OpenRouter, ExosAI, ExosAI GLM 5.3, TokenRouter), agent model tiering and Pack A policy. Refresh with `python tools\gen_models.py` from the repo root. |
+| `models.md` / `models.json` | Current model inventory generated from the local `opencode.jsonc` and the live `opencode models` catalog **without API keys**: configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI, ExosAI GLM 5.3 Flash Abliterated Free, Meta AI, Sybil) and their 218 models, the full live model picker catalog (663 models, 39 free — built-in `opencode/*`, OpenRouter, ExosAI, ExosAI GLM 5.3, Meta AI, Sybil, TokenRouter), agent model tiering and Pack A policy. Refresh with `python tools\gen_models.py` from the repo root. |
 
 Paths inside the copied agents/indexes use `%USERPROFILE%` instead of a machine-specific
 user name. The third-party `external/` trees keep their own licenses.

@@ -494,9 +494,10 @@ agents, slash commands (`/hunt`, `/chain`, `/triage`, `/report`, `/intel`, `/set
 the helper scripts (`rebuild-index.py`, `update.ps1`, `update-all.ps1`,
 `new-engagement.ps1`). `opencode/models.md` and `opencode/models.json` list the current
 configured providers (TokenRouter, OpenRouter DeepSeek, ExosAI, ExosAI GLM 5.3 Flash
-Abliterated Free, Sybil) and the live OpenCode model catalog — 657 models, including the
-9 built-in `opencode/*` free models, OpenRouter, and the free ExosAI/GLM 5.3 models —
-plus agent model tiering (refresh with `python tools\gen_models.py`). Paths in the copied
+Abliterated Free, Meta AI, Sybil) and the live OpenCode model catalog — 663 models,
+including the 9 built-in `opencode/*` free models, OpenRouter, Meta AI, and the free
+ExosAI/GLM 5.3 models — plus agent model tiering (refresh with `python tools\gen_models.py`).
+Paths in the copied
 files use `%USERPROFILE%`; third-party `external/` trees keep their own licenses.
 
 **`opencode.jsonc` is intentionally not committed** — it holds live provider API keys and

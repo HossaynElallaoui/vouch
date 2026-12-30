@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-29",
+  "generated": "2026-12-30",
   "note": "Model inventory derived from the local opencode.jsonc plus the live `opencode models` catalog. API keys are NOT included; set them via the env vars listed per provider or in your own ~/.config/opencode/opencode.jsonc.",
   "live_source": "opencode models",
   "providers": {
@@ -182,6 +182,22 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "models": {
         "glm-5.3-flash-abliterated:free": "GLM 5.3 Flash Abliterated (Free)"
+      }
+    },
+    "meta": {
+      "name": "Meta AI",
+      "baseURL": "https://api.meta.ai/v1",
+      "env": [
+        "META_AI_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "models": {
+        "muse-spark-1.3": "Muse Spark 1.3",
+        "muse-spark-1.2": "Muse Spark 1.2",
+        "muse-spark-1.1": "Muse Spark 1.1",
+        "muse-ember-1.1": "Muse Ember 1.1",
+        "muse-ember-1.0": "Muse Ember",
+        "muse-wonder-1.0": "Muse Wonder"
       }
     },
     "sybil": {
@@ -377,6 +393,20 @@
       ],
       "models": [
         "exosai-glm/glm-5.3-flash-abliterated:free"
+      ]
+    },
+    "meta": {
+      "configured": true,
+      "count": 6,
+      "free_count": 0,
+      "free_models": [],
+      "models": [
+        "meta/muse-ember-1.0",
+        "meta/muse-ember-1.1",
+        "meta/muse-spark-1.1",
+        "meta/muse-spark-1.2",
+        "meta/muse-spark-1.3",
+        "meta/muse-wonder-1.0"
       ]
     },
     "openrouter": {
