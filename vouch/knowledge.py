@@ -192,7 +192,7 @@ def call_mcp_stdio(command, tool: str, arguments: dict,
         cmd = command
         use_shell = True
     elif isinstance(command, (list, tuple)):
-        cmd = [str(x) for x in command]
+        cmd = [os.path.expanduser(str(x)) for x in command]
         use_shell = False
     else:
         raise KnowledgeUnavailable("VulnMCP command must be a string or list")

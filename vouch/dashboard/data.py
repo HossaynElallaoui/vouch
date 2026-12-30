@@ -875,6 +875,13 @@ def _knowledge_tool(ws: Path, tool: str, args: dict):
 
 # ---- vouch CLI bridge ---------------------------------------------------
 
+def shell_argv(command: str) -> list[str]:
+    """Platform shell for boundary.exec: PowerShell on Windows, sh on Kali/Linux."""
+    if os.name == "nt":
+        return ["powershell", "-NoProfile", "-Command", command]
+    return ["sh", "-c", command]
+
+
 def run_vouch(ws: Path, args: list[str], timeout: float = 180.0) -> dict:
     env = os.environ.copy()
     env["VOUCH_WORKSPACE"] = str(ws)
@@ -994,7 +1001,7 @@ def tool_action(ws: Path, tool: str, args: dict) -> dict:
             raise ApiError("command required")
         return run_vouch(ws, ["boundary", "exec", "--json", "--source",
                               str(args.get("source") or "dashboard"), "--",
-                              "powershell", "-NoProfile", "-Command", command],
+                              *shell_argv(command)],
                          timeout=float(args.get("timeout") or 300))
     if tool.startswith("pipeline."):
         return _wrapped_call(lambda: _pipeline_tool(ws, tool, args))

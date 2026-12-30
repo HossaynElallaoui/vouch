@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from vouch import context, db, telemetry
+from vouch import context, db, hostinfo, procutil, telemetry
 
 PHASES = ["Intake", "Scope", "Plan", "Recon", "Hunt", "Validate", "Report", "Done"]
 _RUNS: dict[str, "Run"] = {}
@@ -36,16 +36,7 @@ def iso(ts: float | None) -> str:
 
 
 def discover_cli() -> str:
-    env = os.environ.get("OPENCODE_CLI")
-    candidates = [
-        env,
-        str(Path(os.environ.get("LOCALAPPDATA", "")) /
-            "Programs/ai.opencode.desktop/resources/opencode-cli.exe"),
-        str(Path(os.environ.get("APPDATA", "")) /
-            "ai.opencode.desktop/cli/2.5.1-x64/opencode-cli.exe"),
-        shutil.which("opencode-cli"),
-        shutil.which("opencode"),
-    ]
+    candidates = hostinfo.opencode_cli_candidates()
     for c in candidates:
         if c and Path(c).is_file():
             return str(c)
@@ -897,7 +888,7 @@ def _opencode(run: Run) -> None:
         proc = subprocess.Popen(
             cmd, cwd=run.workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=flags)
+            creationflags=flags, start_new_session=(os.name != "nt"))
     except OSError as exc:
         run.emit("error", f"failed to start OpenCode: {exc}")
         run.exit_code = 127
@@ -1351,11 +1342,9 @@ def stop_run(run_id: str, reason: str = "") -> dict:
     # 3) kill the CLI process tree so no local process survives.
     if run.proc and run.proc.poll() is None:
         try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(run.proc.pid), "/T", "/F"],
-                               capture_output=True, text=True, timeout=15)
-            else:
-                run.proc.terminate()
+            # Windows: taskkill /T /F; POSIX: SIGTERM/SIGKILL to the group
+            # (the CLI is spawned with start_new_session=True).
+            procutil.terminate_tree(run.proc)
         except Exception as exc:
             run.emit("stderr", f"stop failed: {exc}")
     run._write_meta()

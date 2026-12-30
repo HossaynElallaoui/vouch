@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vouch Dashboard
+Comment=Local hunting dashboard + modular pipeline (runs entirely on this Kali host)
+Exec=/usr/bin/env bash -c "exec \"$(dirname "$(readlink -f %k)")"/run-kali-gui.sh"
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;Security;
+StartupNotify=false
+
+# HOW TO USE (see also scripts/README-kali.md):
+#   cp ~/path/to/vouch/scripts/vouch-dashboard.desktop ~/Desktop/
+#   chmod +x ~/Desktop/vouch-dashboard.desktop
+# The Exec line above finds run-kali-gui.sh next to this .desktop file at
+# click time, so the vouch checkout can live anywhere (~/vouch, ~/Documents,
+# a mounted share, ...) -- no path editing needed as long as run-kali-gui.sh
+# sits in the same scripts/ folder as this file. If your desktop environment
+# does not expand %k, replace Exec with the absolute path to run-kali-gui.sh:
+#   Exec=/home/kali/vouch/scripts/run-kali-gui.sh

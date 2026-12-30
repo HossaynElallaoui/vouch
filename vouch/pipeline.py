@@ -22,13 +22,12 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from vouch import artifacts, db, knowledge, stages
+from vouch import artifacts, db, hostinfo, knowledge, procutil, stages
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 DEFAULT_BUDGET = {"tokens": 0, "calls": 0, "wall_seconds": 0}
@@ -98,22 +97,9 @@ def _unregister_proc(pipeline_run_id: str | None, proc) -> None:
 
 
 def _terminate_proc(proc) -> None:
-    try:
-        if proc.poll() is not None:
-            return
-    except Exception:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, timeout=10)
-        else:
-            proc.terminate()
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    # Windows: taskkill /T; POSIX (Kali/Linux): SIGTERM/SIGKILL to the child's
+    # process group (spawned with start_new_session=True in _run_process).
+    procutil.terminate_tree(proc)
 
 
 def _run_process(ws: Path, run: dict, cmd, *, cwd: str, env: dict,
@@ -125,7 +111,7 @@ def _run_process(ws: Path, run: dict, cmd, *, cwd: str, env: dict,
         proc = subprocess.Popen(
             cmd, shell=shell, cwd=cwd, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            creationflags=flags)
+            creationflags=flags, start_new_session=(os.name != "nt"))
     except OSError as exc:
         return {"returncode": None, "stdout": "", "stderr": "", "timed_out": False,
                 "stopped": False, "error": exc}
@@ -212,17 +198,9 @@ def _tail(text: str, n: int = 400) -> str:
 
 
 def _discover_opencode_cli() -> str:
-    """Locate the OpenCode CLI for agent-adapter stages."""
-    candidates = [
-        os.environ.get("VOUCH_OPENCODE_CLI"),
-        os.environ.get("OPENCODE_CLI"),
-        str(Path(os.environ.get("LOCALAPPDATA", "")) /
-            "Programs/ai.opencode.desktop/resources/opencode-cli.exe"),
-        str(Path(os.environ.get("APPDATA", "")) /
-            "ai.opencode.desktop/cli/2.5.1-x64/opencode-cli.exe"),
-        shutil.which("opencode-cli"),
-        shutil.which("opencode"),
-    ]
+    """Locate the OpenCode CLI for agent-adapter stages (Windows + Kali/Linux)."""
+    candidates = hostinfo.opencode_cli_candidates(
+        extra_env=("VOUCH_OPENCODE_CLI",))
     for c in candidates:
         c = str(c or "").strip().strip('"')
         if c and Path(c).is_file():

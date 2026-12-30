@@ -262,16 +262,28 @@
   }
 
   // ---- health / agents / models -----------------------------------------
+  function hostLabel() {
+    const h = (state.health && state.health.host) || null;
+    if (!h) return "";
+    const name = h.distro || h.system || "";
+    return name ? `Running on: ${name} (local)` : "";
+  }
+  function updateHostHint() {
+    const el = $("#pipeline-host-hint");
+    if (el) el.textContent = hostLabel() || "Running on: local host";
+  }
   function updateHealth() {
     const pill = $("#health-pill");
     const h = state.health;
+    updateHostHint();
     if (!h) { pill.className = "pill pill-red"; pill.textContent = "dashboard offline"; pill.title = ""; return; }
+    const hostTag = (h.host && h.host.system) ? " · " + h.host.system + (h.host.machine ? "/" + h.host.machine : "") : "";
     if (h.opencode_cli) {
       pill.className = "pill pill-green"; pill.textContent = "opencode ready";
-      pill.title = h.opencode_cli + " · dashboard " + h.version + " · python " + h.python + (h.programs_root ? " · programs " + h.programs_root : "");
+      pill.title = h.opencode_cli + " · dashboard " + h.version + " · python " + h.python + hostTag + (h.programs_root ? " · programs " + h.programs_root : "");
     } else {
       pill.className = "pill pill-amber"; pill.textContent = "opencode CLI missing";
-      pill.title = "OpenCode CLI not found; set OPENCODE_CLI. Demo mode still works.";
+      pill.title = "OpenCode CLI not found; set OPENCODE_CLI. Demo mode still works." + hostTag;
     }
   }
   async function loadHealth() {
@@ -2635,6 +2647,7 @@
   function renderPipeline() {
     const badge = $("#badge-pipeline");
     const p = state.pipeline;
+    updateHostHint();
     const setHtml = (sel, html) => { const el = $(sel); if (el) el.innerHTML = html; };
     const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
     if (!p) {

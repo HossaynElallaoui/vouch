@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from vouch import hostinfo
 from vouch.dashboard import data, runner
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -23,6 +25,46 @@ VERSION = "0.1.0"
 _MODELS_CACHE: dict = {"ts": 0.0, "items": []}
 _AGENTS_CACHE: dict = {"ts": 0.0, "items": []}
 _CACHE_TTL = 300
+
+
+def health_payload() -> dict:
+    """Health facts: roots, CLI, python and the host platform the tools run on."""
+    legacy = ""
+    try:
+        if data.LEGACY_ROOT.resolve() != data.SECURITY_ROOT.resolve():
+            legacy = str(data.LEGACY_ROOT)
+    except OSError:
+        pass
+    return {
+        "ok": True, "version": VERSION,
+        "opencode_cli": runner.discover_cli(),
+        "security_root": str(data.SECURITY_ROOT),
+        "programs_root": str(data.SECURITY_ROOT),
+        "legacy_root": legacy,
+        "vouch_root": str(data.VOUCH_ROOT),
+        "python": sys.version.split()[0],
+        "host": hostinfo.host_info(),
+    }
+
+
+def _open_browser(url: str) -> None:
+    """Open the dashboard URL in the local GUI browser (webbrowser/xdg-open)."""
+    try:
+        if webbrowser.open(url):
+            return
+    except Exception:
+        pass
+    if os.name != "nt":
+        for opener in ("xdg-open", "gio", "open"):
+            if not shutil.which(opener):
+                continue
+            try:
+                subprocess.Popen(
+                    [opener, url], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                return
+            except OSError:
+                continue
 
 
 def _models() -> list[str]:
@@ -144,21 +186,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/favicon.ico":
                 return self._static("favicon.svg")
             if path == "/api/health":
-                legacy = ""
-                try:
-                    if data.LEGACY_ROOT.resolve() != data.SECURITY_ROOT.resolve():
-                        legacy = str(data.LEGACY_ROOT)
-                except OSError:
-                    pass
-                return self._json({
-                    "ok": True, "version": VERSION,
-                    "opencode_cli": runner.discover_cli(),
-                    "security_root": str(data.SECURITY_ROOT),
-                    "programs_root": str(data.SECURITY_ROOT),
-                    "legacy_root": legacy,
-                    "vouch_root": str(data.VOUCH_ROOT),
-                    "python": sys.version.split()[0],
-                })
+                return self._json(health_payload())
             if path == "/api/mcp":
                 q = self._query()
                 ws = q.get("workspace") or None
@@ -349,20 +377,25 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,59}$", name):
                     raise data.ApiError("name must be 1-60 chars: letters, digits, dot, dash, underscore")
                 scope = body.get("scope") if body.get("scope") in ("engagement", "site") else "engagement"
-                script = Path.home() / ".config" / "opencode" / "security" / "new-engagement.ps1"
-                if not script.is_file():
-                    raise data.ApiError(f"engagement script not found: {script}")
-                p = subprocess.run(
-                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                     "-File", str(script), "-Name", name, "-Scope", scope,
-                     "-Root", str(data.SECURITY_ROOT)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=90)
-                if p.returncode != 0:
-                    raise data.ApiError((p.stderr or p.stdout or "create failed").strip()[:500])
-                ws = data.SECURITY_ROOT / name
+                if os.name == "nt" and shutil.which("powershell"):
+                    script = Path.home() / ".config" / "opencode" / "security" / "new-engagement.ps1"
+                    if not script.is_file():
+                        raise data.ApiError(f"engagement script not found: {script}")
+                    p = subprocess.run(
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", str(script), "-Name", name, "-Scope", scope,
+                         "-Root", str(data.SECURITY_ROOT)],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        timeout=90)
+                    if p.returncode != 0:
+                        raise data.ApiError((p.stderr or p.stdout or "create failed").strip()[:500])
+                    ws = data.SECURITY_ROOT / name
+                    return self._json({"workspace": data.workspace_summary(ws),
+                                       "output": (p.stdout or "").strip()})
+                # Kali/Linux: scaffold the program natively (no PowerShell here).
+                ws, output = _create_workspace_native(name, scope)
                 return self._json({"workspace": data.workspace_summary(ws),
-                                   "output": (p.stdout or "").strip()})
+                                   "output": output})
             return self._error("not found", 404)
         except data.ApiError as exc:
             return self._error(str(exc), 400)
@@ -417,17 +450,72 @@ class Handler(BaseHTTPRequestHandler):
             return
 
 
+def _create_workspace_native(name: str, scope: str) -> tuple[Path, str]:
+    """Scaffold a program on POSIX (Kali/Linux) where new-engagement.ps1 cannot run.
+
+    Copies the programs-folder `_template` when present ({{NAME}}/{{DATE}}
+    substitution, scope-site.md swap), otherwise creates a minimal layout.
+    """
+    ws = data.SECURITY_ROOT / name
+    if ws.exists():
+        raise data.ApiError(f"program already exists: {ws}")
+    template = data.SECURITY_ROOT / "_template"
+    if not template.is_dir():
+        template = data.LEGACY_ROOT / "_template"
+    ws.mkdir(parents=True)
+    if template.is_dir():
+        shutil.copytree(template, ws, dirs_exist_ok=True)
+        if scope == "site" and (ws / "scope-site.md").is_file():
+            shutil.copyfile(ws / "scope-site.md", ws / "scope.md")
+        if (ws / "scope-site.md").is_file():
+            try:
+                (ws / "scope-site.md").unlink()
+            except OSError:
+                pass
+        date = time.strftime("%Y-%m-%d")
+        for f in ws.rglob("*"):
+            if not f.is_file():
+                continue
+            try:
+                text = f.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "{{NAME}}" in text or "{{DATE}}" in text:
+                try:
+                    f.write_text(text.replace("{{NAME}}", name).replace("{{DATE}}", date),
+                                 encoding="utf-8")
+                except OSError:
+                    pass
+    else:
+        (ws / "scope.md").write_text(
+            f"# {name}\n\nIn scope:\n\n<!-- TODO: record authorized in-scope "
+            "hosts/URLs here before running the pipeline. -->\n", encoding="utf-8")
+        for sub in ("findings", "reports", "notes", "evidence"):
+            (ws / sub).mkdir(exist_ok=True)
+    r = data.run_vouch(ws, ["init"], timeout=60)
+    if not r.get("ok"):
+        raise data.ApiError(f"vouch init failed for {name}: "
+                            f"{str(r.get('stderr') or r.get('code'))[:300]}")
+    return ws, f"Created program natively: {ws}\nInitialized vouch ledger: {ws / '.vouch'}"
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     url = f"http://{host}:{port}/"
+    hi = hostinfo.host_info()
     print(f"vouch dashboard {VERSION}")
     print(f"  url:        {url}")
+    print(f"  host:       {hi['distro'] or hi['system']} "
+          f"({hi['system']} {hi['release']}, python {hi['python']}, local)")
     print(f"  programs:   {data.SECURITY_ROOT}")
     print(f"  opencode:   {runner.discover_cli() or 'NOT FOUND (set OPENCODE_CLI)'}")
     print("  stop:       Ctrl+C")
     if open_browser:
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        # Browsers reject 0.0.0.0 in some setups; open loopback instead.
+        open_host = "127.0.0.1" if host in ("0.0.0.0", "::", "[::]") else host
+        browser_url = f"http://{open_host}:{port}/"
+        threading.Timer(0.8, lambda: _open_browser(browser_url)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

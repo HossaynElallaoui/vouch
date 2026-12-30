@@ -1,0 +1,27 @@
+# vouch dashboard as a systemd --user service (alternative to the desktop launcher).
+#
+# Install (adjust WorkingDirectory to your checkout first):
+#   mkdir -p ~/.config/systemd/user
+#   cp scripts/vouch-dashboard.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now vouch-dashboard
+#   journalctl --user -u vouch-dashboard -f
+# The dashboard then listens on http://127.0.0.1:8765 on THIS host.
+# To bind the LAN instead, add --host 0.0.0.0 to ExecStart (trusted networks only).
+
+[Unit]
+Description=Vouch hunting dashboard (local, on this Kali host)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/vouch
+ExecStart=/usr/bin/python3 vouch.py dashboard
+Restart=on-failure
+RestartSec=3
+# The dashboard spawns adapter/agent subprocesses from its own tree; keep the
+# stop semantics simple and local (no PrivateTmp: stages share workspace files).
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

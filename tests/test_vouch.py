@@ -855,7 +855,7 @@ def test_pipeline(base: Path) -> None:
                    "knowledge-cards-pane", "btn-knowledge-seed", "btn-knowledge-query",
                    "knowledge-result", "badge-pipeline",
                    "pipeline-init-template", "pipeline-template-select",
-                   "btn-pipeline-template-apply"):
+                   "btn-pipeline-template-apply", "pipeline-host-hint"):
         assert marker in html_text, f"index.html missing pipeline marker {marker}"
     for marker in ("refreshPipeline", "renderPipeline", "pipelineInit", "pipelineDecide",
                    "pipelineResume", "openPipelineRunModal", "openPipelineDefineModal",
@@ -866,11 +866,57 @@ def test_pipeline(base: Path) -> None:
                    "openPipelineResumeModal", "modal-pipeline-model",
                    "data-run-model-stage", "data-pipeline-stop",
                    "data-resume-model-stage",
-                   "pipeline.install_template", "pipeline.stop"):
+                   "pipeline.install_template", "pipeline.stop",
+                   "hostLabel", "updateHostHint"):
         assert marker in js_text, f"app.js missing pipeline marker {marker}"
     for marker in (".pipeline-grid", ".pipeline-run-stages", ".pipeline-pending-item",
                    ".knowledge-card-item", ".kv-grid"):
         assert marker in css_text, f"app.css missing pipeline marker {marker}"
+
+    # --- native Kali/Linux hosting helpers: host facts, CLI discovery, tree kill ---
+    from vouch import hostinfo as _hostinfo, procutil as _procutil
+    from vouch.dashboard import server as _dash_server
+    kali_osrel = (
+        '# Kali\n'
+        'PRETTY_NAME="Kali GNU/Linux Rolling"\n'
+        'NAME="Kali GNU/Linux"\n'
+        'ID=kali\n'
+        'VERSION_ID="2025.1"\n'
+        'HOME_URL="https://www.kali.org/"\n'
+        "SUPPORT_URL='https://forums.kali.org/'\n"
+        'PLAIN=unquoted\n')
+    fields = _hostinfo.parse_os_release(kali_osrel)
+    assert fields["NAME"] == "Kali GNU/Linux", fields
+    assert fields["PRETTY_NAME"] == "Kali GNU/Linux Rolling", fields
+    assert fields["ID"] == "kali" and fields["PLAIN"] == "unquoted", fields
+    assert fields["SUPPORT_URL"] == "https://forums.kali.org/", fields
+    hi = _hostinfo.host_info()
+    assert hi["local"] is True and hi["system"] and hi["python"], hi
+    hp = _dash_server.health_payload()
+    assert hp["ok"] and hp["host"]["local"] is True and hp["host"]["system"], hp.get("host")
+    assert "python" in hp and "opencode_cli" in hp, hp
+    # tree-kill plan selection is pure logic (host-safe on Windows CI too)
+    assert _procutil.tree_kill_plan("nt", 42) == (
+        "taskkill", ["taskkill", "/PID", "42", "/T", "/F"])
+    assert _procutil.tree_kill_plan("posix", 42) == ("killpg", ["42"])
+    # CLI discovery: env first, then Linux install dirs, then PATH
+    cands = _hostinfo.opencode_cli_candidates(
+        extra_env=("VOUCH_OPENCODE_CLI",),
+        env={"VOUCH_OPENCODE_CLI": "/opt/custom/vouch-oc",
+             "OPENCODE_CLI": "/x/oc", "LOCALAPPDATA": "", "APPDATA": ""},
+        home=Path("/home/kali"))
+    assert cands[0] == "/opt/custom/vouch-oc" and cands[1] == "/x/oc", cands
+    assert any(str(c).endswith((".opencode/bin/opencode-cli", ".opencode\\bin\\opencode-cli"))
+               or ".opencode" in str(c) and "opencode-cli" in str(c) for c in cands), cands
+    assert any("opencode-cli" in str(c) and ("/usr/local/bin" in str(c).replace("\\", "/"))
+               for c in cands), cands
+    # Kali scripts ship with the repo and are GUI-launchable
+    for fname in ("install-kali.sh", "run-kali-gui.sh", "vouch-dashboard.desktop",
+                  "vouch-dashboard.service", "README-kali.md"):
+        assert (ROOT / "scripts" / fname).is_file(), f"scripts/{fname} missing"
+    kali_readme = (ROOT / "scripts" / "README-kali.md").read_text(encoding="utf-8")
+    assert "127.0.0.1:8765" in kali_readme and "VOUCH_VULNMCP_CMD" in kali_readme, "README-kali"
+    assert "no SSH" in kali_readme, "README-kali must state local/no-SSH hosting"
 
 
 def main() -> int:

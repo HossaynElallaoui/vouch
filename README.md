@@ -341,6 +341,37 @@ vouch dashboard --host 0.0.0.0  # only on trusted networks — no auth layer
 
 A local stdlib-only web console over the same workspace, ledger and OpenCode CLI.
 
+### Hosting in Kali Linux (GUI, everything local)
+
+Run the whole app **inside a Kali GUI VM/desktop** — dashboard, pipeline tool
+execution, OpenCode agents and MCP servers are all local subprocesses on Kali.
+No SSH, no remote executor.
+
+```bash
+bash scripts/install-kali.sh                 # python3/git/curl + nmap/ffuf/gobuster/sqlmap/nikto/whatweb/hydra/john/seclists (best-effort)
+bash scripts/install-kali.sh --with-opencode # + opencode-cli (~/.opencode/bin)
+python3 vouch.py dashboard                   # http://127.0.0.1:8765, opens the Kali browser
+```
+
+Launch options: terminal (`python3 vouch.py dashboard`, `--no-open` for
+headless-in-GUI, `--host 0.0.0.0` for trusted LAN access), desktop icon
+(`scripts/vouch-dashboard.desktop` → `scripts/run-kali-gui.sh`, copiable to
+`~/Desktop`), or a `systemd --user` service (`scripts/vouch-dashboard.service`).
+Full walkthrough: [`scripts/README-kali.md`](scripts/README-kali.md).
+
+On Kali, pipeline `command` adapters run via `sh` with binaries resolved from
+`PATH` (e.g. `nmap`, `ffuf`), the dashboard **boundary.exec** tool uses
+`sh -c`, stop/timeout signals the whole process group (SIGTERM → SIGKILL), and
+"create workspace" scaffolds programs natively. `/api/health` reports
+`host{system,release,machine,distro,python,local:true}` (distro parsed from
+`/etc/os-release` — e.g. *Kali GNU/Linux Rolling*), shown as a **Running on:**
+pill in the Pipeline tab and health tooltip, so you can confirm tools/MCPs
+execute on that host. VulnMCP runs locally via `VOUCH_VULNMCP_CMD` pointed at
+your Kali install (e.g. `poetry --directory ~/VulnMCP run vulnmcp`); dashboard
+MCP servers launch as local stdio subprocesses too. OpenCode CLI discovery
+covers `OPENCODE_CLI`, `~/.opencode/bin`, `~/.local/bin`, `/usr/local/bin`,
+`/usr/bin`, then `PATH`.
+
 **Program chooser (entry screen).** On boot the dashboard opens a full-screen chooser
 instead of dropping straight into a workspace. It lists every bug bounty program found
 under the programs folder `%USERPROFILE%\Desktop\bug bounty programes` (override with
