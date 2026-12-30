@@ -772,3 +772,93 @@ def validate_pipeline(defn: dict, registry: dict[str, dict]) -> dict:
 
 def default_pipeline() -> dict:
     return copy.deepcopy(DEFAULT_PIPELINE)
+
+
+_RECON_TEMPLATE = {
+    "apiVersion": "pipeline/v1",
+    "id": "recon-web",
+    "version": "1",
+    "methodology": {
+        "name": "bb-methodology",
+        "context": "web-app-pentest",
+        "phases": [
+            "0-1 Session start + Recon (osint)",
+            "2 Mapping & analysis (js-grab -> js-analyze)",
+            "2.5 Enrichment (intel)",
+        ],
+        "skill_index": "skill-index.md",
+        "context_index": "context-index.md",
+    },
+    "stages": [
+        {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+        {"id": "js-grab", "module": "js-grab", "version": "1.0.0",
+         "inputs": {"targets": [{"from": "osint", "port": "assets"}]}},
+        {"id": "js-analyze", "module": "js-analyze", "version": "1.0.0",
+         "inputs": {"js": [{"from": "js-grab", "port": "js"}]}},
+        {"id": "intel", "module": "intel", "version": "1.0.0",
+         "inputs": {"sources": [
+             {"from": "osint", "port": "assets"},
+             {"from": "js-analyze", "port": "assets"},
+             {"from": "js-analyze", "port": "leads"},
+         ]}},
+    ],
+}
+
+_ASSESS_TEMPLATE = {
+    "apiVersion": "pipeline/v1",
+    "id": "assess-web",
+    "version": "1",
+    "methodology": {
+        "name": "bb-methodology",
+        "context": "web-app-pentest",
+        "phases": [
+            "0-1 Session start + Recon (osint)",
+            "2.5 Enrichment (intel)",
+            "3 Vulnerability discovery (dast)",
+            "3-4 Prove & escalate (pentest)",
+            "5 Validate & report (triage)",
+        ],
+        "skill_index": "skill-index.md",
+        "context_index": "context-index.md",
+    },
+    "stages": [
+        {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+        {"id": "intel", "module": "intel", "version": "1.0.0",
+         "inputs": {"sources": [{"from": "osint", "port": "assets"}]}},
+        {"id": "dast", "module": "dast", "version": "1.0.0",
+         "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                    "knowledge": [{"from": "intel", "port": "intel"}]}},
+        {"id": "pentest", "module": "pentest", "version": "1.0.0",
+         "inputs": {"targets": [{"from": "osint", "port": "assets"}],
+                    "leads": [{"from": "dast", "port": "leads"}],
+                    "knowledge": [{"from": "intel", "port": "intel"}],
+                    "observations": [{"from": "dast", "port": "observations"}]}},
+        {"id": "triage", "module": "triage", "version": "1.0.0",
+         "inputs": {"findings": [{"from": "pentest", "port": "findings"}],
+                    "evidence": [{"from": "dast", "port": "observations"}]}},
+    ],
+}
+
+
+def builtin_templates() -> dict[str, dict]:
+    """Built-in pipeline templates selectable by id (`pipeline init --template`)."""
+    return {
+        "default-web": {
+            "title": "Default web engagement (bb-methodology)",
+            "description": ("Full 7-stage bb-methodology flow: OSINT -> JS grab -> "
+                            "JS analyze -> Intel -> DAST -> Pentest -> Triage."),
+            "definition": copy.deepcopy(DEFAULT_PIPELINE),
+        },
+        "recon-web": {
+            "title": "Recon & mapping only",
+            "description": ("Reconnaissance, JS grabbing/analysis and enrichment: "
+                            "OSINT -> JS grab -> JS analyze -> Intel."),
+            "definition": copy.deepcopy(_RECON_TEMPLATE),
+        },
+        "assess-web": {
+            "title": "Assessment (recon, DAST, pentest, triage)",
+            "description": ("Scope-driven assessment without JS mapping: "
+                            "OSINT -> Intel -> DAST -> Pentest -> Triage."),
+            "definition": copy.deepcopy(_ASSESS_TEMPLATE),
+        },
+    }

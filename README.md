@@ -195,21 +195,31 @@ Every `pipeline init` installs the default **`default-web` v2** template derived
 `opencode/security/skill-index.md`, `contexts`, `instructions`, `stop_conditions`) that is
 merged into the unit payload and prompt, so the pipeline runs your skills and methodology keep
 being applied on every program. `pipeline init` upgrades an untouched v1 `default-web` file
-automatically (and reports `"upgraded_default": true`), leaves customized definitions alone,
-and `--template <file>` still installs a custom definition.
+automatically (and reports `"upgraded_default": true`), leaves customized definitions alone.
+
+Pick a template at init time with `--template <id|file>`: built-ins are `default-web`
+(full 7-stage bb-methodology flow), `recon-web` (OSINT -> JS grab -> JS analyze -> Intel) and
+`assess-web` (OSINT -> Intel -> DAST -> Pentest -> Triage). Drop your own `*.json` templates in
+`<ws>/.vouch/pipeline/templates/` (or `$VOUCH_TEMPLATES_DIR`) and they show up by id/filename in
+`vouch pipeline templates`, `pipeline init --template <id>` and the dashboard; a JSON file path
+still works too.
 
 ```powershell
 vouch pipeline init --workspace <eng> --name "Acme" --rate-rps 5 --concurrency 2 `
-  --budget-tokens 300000 --budget-calls 100 --wall-seconds 3600
+  --budget-tokens 300000 --budget-calls 100 --wall-seconds 3600 [--template recon-web]
 vouch pipeline show --workspace <eng>
+vouch pipeline templates
 vouch pipeline stages
 vouch pipeline validate --file custom-pipeline.json
 vouch pipeline define custom-pipeline.json --workspace <eng>   # add/remove/reorder stages
 vouch pipeline run --workspace <eng>                          # full pipeline (or --stage <id> standalone)
+vouch pipeline run --workspace <eng> --model opencode/big-pickle `
+  --stage-model pentest=opencode/other-model                  # global / per-stage model for agent stages
 vouch pipeline run --workspace <eng> --stage marker --input-release rel_... --config stage-cfg.json
 vouch pipeline run --workspace <eng> --config run-config.json # per-stage config overrides
 vouch pipeline status --workspace <eng> [prun_...]
-vouch pipeline resume <prun_...> [--max-units N] [--budget-tokens N --budget-calls N --wall-seconds N]
+vouch pipeline resume <prun_...> [--model M] [--stage-model STAGE=MODEL] [--max-units N] [--budget-tokens N --budget-calls N --wall-seconds N]
+vouch pipeline stop <prun_...>                                # stop a running/paused run; pending units stay resumable
 vouch pipeline decide <stage_run_id> <artifact_id> approve|reject --note "..."
 vouch pipeline release list|show|export|import ...
 vouch pipeline artifact list|show ...
@@ -292,7 +302,13 @@ tokens/calls/wall-time/units (`--max-units`), pausing with `pause_reason` (`budg
 `awaiting_human`; `pipeline decide` records approve/reject per pending artifact, then
 `pipeline resume <prun>` finalizes the release (rejected artifacts are suppressed, never promoted).
 Every unit emits `coverage` (done/failed/blocked/skipped), and stage runs record usage
-(`tokens, calls, turns, knowledge_calls, units_*, wall_seconds`).
+(`tokens, calls, turns, knowledge_calls, units_*, wall_seconds`). `pipeline stop <prun>` (dashboard
+**Stop run**, tool `pipeline.stop`) writes a stop marker for the run, kills active adapter
+subprocesses and reconciles paused/in-flight rows to `stopped`; the interrupted unit stays pending so
+a later `pipeline resume` continues idempotently. `--model` / `--stage-model STAGE=MODEL` (or
+`model` / `stage_models` on the dashboard/tool bridge) override agent-stage models at run or resume
+time; per-stage picks win over the global model. `pipeline resume --config <file>` can also revise a
+paused/stopped stage's config before re-running it.
 
 ### 9. VulnMCP knowledge gateway + technique cards
 
@@ -443,9 +459,9 @@ gate refusals show the `REFUSED:` reason.
 
 **4. Pipeline & Knowledge** — the modular hunting pipeline and VulnMCP gateway over the same workspace.
 
-- **Pipeline program** — shows pinned `program_id`, scope snapshot, scope-drift warning, pipeline id/version and counts. **Initialize pipeline** pins the program + scope snapshot and installs `.vouch/pipeline/pipeline.json`; **Refresh scope snapshot** re-pins after an authorized `scope.md` change (profile fields: rate limit, concurrency, token/call/wall budgets).
-- **Stages & wiring** — renders each declared stage instance with module@version, adapter/unit source, typed input wiring (`targets ← osint.assets`) and outputs, plus the reusable **stage module registry** (ports, adapter, unit source, AI plane, budget). **Validate** checks the installed definition; **Edit definition JSON** validates and installs a reordered/edited pipeline with custom stage plugins.
-- **Run pipeline** — modal to run the full pipeline or one standalone stage (`--stage <module>`), with optional input release ids/bundle paths, per-stage config JSON (e.g. adapter commands), max-units pause, and budget overrides. Paused / `awaiting_human` runs show **Resume**; every run lists stage status, unit counts, token/call/intel usage, pause reason and release link.
+- **Pipeline program** — shows pinned `program_id`, scope snapshot, scope-drift warning, pipeline id/version and counts. **Initialize pipeline** pins the program + scope snapshot and installs `.vouch/pipeline/pipeline.json`; the init form has a **Pipeline template** select (default installed, `default-web`, `recon-web`, `assess-web`, or workspace templates). The template selector + **Apply template** swaps the installed definition without re-initializing the program. **Refresh scope snapshot** re-pins after an authorized `scope.md` change (profile fields: rate limit, concurrency, token/call/wall budgets).
+- **Stages & wiring** — renders each declared stage instance with module@version, adapter/unit source, typed input wiring (`targets ← osint.assets`) and outputs, stage model pill when configured, plus the reusable **stage module registry** (ports, adapter, unit source, AI plane, budget). **Validate** checks the installed definition; **Edit definition JSON** validates and installs a reordered/edited pipeline with custom stage plugins.
+- **Run pipeline** — modal to run the full pipeline or one standalone stage (`--stage <module>`), with a **model** select for all agent stages plus per-stage model selects (populated from `/api/models`, respecting the models enabled in settings), optional input release ids/bundle paths, per-stage config JSON (e.g. adapter commands), max-units pause, and budget overrides. Paused / `stopped` / `awaiting_human` runs show **Resume** (with the same model, per-stage model and budget overrides); running runs show **Stop run**; every run lists stage status, model, unit counts, token/call/intel usage, pause reason and release link.
 - **Human decisions** — pending promotion-gate artifacts with **Approve** / **Reject** actions (`pipeline.decide`); resuming after all decisions finalizes the release.
 - **Artifacts & releases** — filterable recent artifact table (type, origin/trust, summary, producer, time) with a JSON viewer for the full envelope; **Releases** lists immutable handoff snapshots (counts, suppressed reasons) with full release JSON on demand.
 - **VulnMCP knowledge** — technique-card management (seed draft cards from a CWE, add a card manually, approve/retire/restore with human review, render active cards) and a **Query** pane for sanitized, cached read-only VulnMCP tool calls with citations/redaction display. Shows whether the gateway is configured (`VOUCH_VULNMCP_CMD`), cache size and active-card count.
@@ -457,7 +473,7 @@ API notes: all endpoints are JSON under `/api/*` (`/api/health` incl. `programs_
 `/api/run/<id>/instruct`, `/api/run/<id>/wrapup`, `/api/run/<id>/compact`,
 `/api/run/<id>/checkpoint`, `/api/run/<id>/fresh`, `/api/mcp`, `/api/mcp/action`,
 `/api/tool`, `/api/report/draft`, `/api/report/save`, `/api/workspace/create`).
-`POST /api/tool` also exposes pipeline actions (`pipeline.init|scope_refresh|validate|define|run|resume|decide|status|artifact|release`) and knowledge actions (`knowledge.query|cards|seed|card_add|card_status`).
+`POST /api/tool` also exposes pipeline actions (`pipeline.init|scope_refresh|validate|define|templates|install_template|run|resume|stop|decide|status|artifact|release`) and knowledge actions (`knowledge.query|cards|seed|card_add|card_status`); `pipeline.run`/`pipeline.resume` accept `model` and `stage_models` (`{stage_id: model}`).
 `POST /api/run/start` accepts `model` (lead), `worker_model` (sub-agents), `budget_tokens`,
 `budget_turns`, `reserve_pct` and `prompt_mode` alongside the agent/prompt fields; snapshots
 and run history rows echo `worker_model` and the effective budget. File access

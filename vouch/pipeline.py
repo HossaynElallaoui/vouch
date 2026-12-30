@@ -16,6 +16,7 @@ Each stage module runs in its own invocation with:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -46,6 +48,130 @@ def pipeline_dir(ws: Path) -> Path:
 
 def pipeline_def_path(ws: Path) -> Path:
     return pipeline_dir(ws) / "pipeline.json"
+
+
+_ACTIVE_RUNS: set[str] = set()
+_ACTIVE_RUNS_LOCK = threading.Lock()
+_ACTIVE_PROCS: dict[str, list] = {}
+_ACTIVE_PROCS_LOCK = threading.Lock()
+
+
+def _stop_marker_path(ws: Path, pipeline_run_id: str) -> Path:
+    return pipeline_dir(ws) / "stop" / f"{pipeline_run_id}.flag"
+
+
+def _stop_requested(ws: Path, pipeline_run_id: str | None) -> bool:
+    prid = str(pipeline_run_id or "").strip()
+    if not prid:
+        return False
+    return _stop_marker_path(Path(ws), prid).is_file()
+
+
+def _clear_stop(ws: Path, pipeline_run_id: str | None) -> None:
+    prid = str(pipeline_run_id or "").strip()
+    if not prid:
+        return
+    try:
+        _stop_marker_path(Path(ws), prid).unlink()
+    except OSError:
+        pass
+
+
+def _register_proc(pipeline_run_id: str | None, proc) -> None:
+    prid = str(pipeline_run_id or "").strip()
+    if not prid:
+        return
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.setdefault(prid, []).append(proc)
+
+
+def _unregister_proc(pipeline_run_id: str | None, proc) -> None:
+    prid = str(pipeline_run_id or "").strip()
+    if not prid:
+        return
+    with _ACTIVE_PROCS_LOCK:
+        items = _ACTIVE_PROCS.get(prid) or []
+        if proc in items:
+            items.remove(proc)
+        if not items:
+            _ACTIVE_PROCS.pop(prid, None)
+
+
+def _terminate_proc(proc) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=10)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_process(ws: Path, run: dict, cmd, *, cwd: str, env: dict,
+                 timeout: float | None, shell: bool = False) -> dict:
+    """Spawn an adapter subprocess, tracking it so `pipeline stop` can kill it."""
+    prid = str(run.get("pipeline_run_id") or "")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            cmd, shell=shell, cwd=cwd, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            creationflags=flags)
+    except OSError as exc:
+        return {"returncode": None, "stdout": "", "stderr": "", "timed_out": False,
+                "stopped": False, "error": exc}
+    _register_proc(prid, proc)
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream, bucket: list[str]) -> None:
+        try:
+            bucket.append(stream.read() or "")
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    started = time.time()
+    stopped = timed_out = False
+    try:
+        while proc.poll() is None:
+            if _stop_requested(ws, prid):
+                stopped = True
+                _terminate_proc(proc)
+                break
+            if timeout and (time.time() - started) >= timeout:
+                timed_out = True
+                _terminate_proc(proc)
+                break
+            time.sleep(0.2)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        t_out.join(timeout=3)
+        t_err.join(timeout=3)
+    finally:
+        _unregister_proc(prid, proc)
+        try:
+            if proc.poll() is None:
+                _terminate_proc(proc)
+        except Exception:
+            pass
+    return {"returncode": proc.returncode, "stdout": "".join(out_chunks),
+            "stderr": "".join(err_chunks), "timed_out": timed_out,
+            "stopped": stopped, "error": None}
 
 
 def _read_json_file(path: Path, what: str):
@@ -170,6 +296,115 @@ def _install_default_pipeline(ws: Path, reg: dict[str, dict]) -> dict:
     return defn
 
 
+def _template_dirs(ws: Path | None = None) -> list[Path]:
+    dirs: list[Path] = []
+    if ws is not None:
+        dirs.append(pipeline_dir(ws) / "templates")
+    env = os.environ.get("VOUCH_TEMPLATES_DIR") or ""
+    for part in env.split(os.pathsep):
+        if part.strip():
+            dirs.append(Path(part.strip()).expanduser())
+    return dirs
+
+
+def _template_brief(tid: str, meta: dict, *, source: str, path: str = "",
+                    builtin: bool = False) -> dict:
+    defn = meta.get("definition") if isinstance(meta, dict) else {}
+    defn = defn if isinstance(defn, dict) else {}
+    stage_ids = [str(e.get("id") or "") for e in (defn.get("stages") or [])
+                 if isinstance(e, dict)]
+    meth = defn.get("methodology") if isinstance(defn.get("methodology"), dict) else {}
+    return {
+        "id": tid,
+        "title": str(meta.get("title") or tid),
+        "description": str(meta.get("description") or ""),
+        "version": str(defn.get("version") or ""),
+        "methodology": str(meth.get("name") or ""),
+        "stages": stage_ids,
+        "stage_count": len(stage_ids),
+        "source": source,
+        "path": path,
+        "builtin": builtin,
+    }
+
+
+def list_templates(ws: Path | None = None) -> list[dict]:
+    """Built-in pipeline templates plus `<ws>/.vouch/pipeline/templates/*.json`."""
+    ws = Path(ws) if ws is not None else None
+    out: list[dict] = []
+    ids: set[str] = set()
+    for tid, meta in sorted(stages.builtin_templates().items()):
+        out.append(_template_brief(tid, meta, source="builtin", builtin=True))
+        ids.add(tid)
+    for d in _template_dirs(ws):
+        if not d.is_dir():
+            continue
+        for fp in sorted(d.glob("*.json")):
+            try:
+                defn = json.loads(fp.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError) as exc:
+                out.append({
+                    "id": fp.stem, "title": fp.stem, "description": "",
+                    "version": "", "methodology": "", "stages": [],
+                    "stage_count": 0, "source": "workspace", "path": str(fp),
+                    "builtin": False, "error": str(exc),
+                })
+                continue
+            if not isinstance(defn, dict):
+                continue
+            tid = str(defn.get("id") or fp.stem).strip() or fp.stem
+            if tid in ids:
+                tid = fp.stem
+            if tid in ids:
+                tid = f"{tid}-{len(out)}"
+            ids.add(tid)
+            meta = {
+                "title": defn.get("title") or fp.stem,
+                "description": defn.get("description") or "",
+                "definition": defn,
+            }
+            out.append(_template_brief(tid, meta, source="workspace", path=str(fp)))
+    return out
+
+
+def resolve_template(ws: Path | None, template: str) -> tuple[dict, dict]:
+    """Resolve a built-in template id, workspace template id/filename, or JSON path."""
+    raw = str(template or "").strip()
+    if not raw:
+        raise db.VouchError("pipeline template id or path is required")
+    builtins = stages.builtin_templates()
+    if raw in builtins:
+        return copy.deepcopy(builtins[raw]["definition"]), {
+            "id": raw, "source": "builtin", "path": "", "builtin": True}
+    p = Path(raw).expanduser()
+    if p.is_file():
+        return _read_json_file(p, "pipeline template"), {
+            "id": p.stem, "source": "file", "path": str(p), "builtin": False}
+    for d in _template_dirs(ws):
+        if not d.is_dir():
+            continue
+        for fp in sorted(d.glob("*.json")):
+            try:
+                defn = json.loads(fp.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(defn, dict):
+                continue
+            if raw in (str(defn.get("id") or ""), fp.stem, fp.name):
+                return defn, {"id": raw, "source": "workspace",
+                              "path": str(fp), "builtin": False}
+    available = ", ".join(t["id"] for t in list_templates(ws)) or "none"
+    raise db.VouchError(
+        f"unknown pipeline template: {raw!r} (available: {available})")
+
+
+def install_template(ws: Path, template: str) -> dict:
+    ws = Path(ws)
+    defn, meta = resolve_template(ws, template)
+    res = save_pipeline_def(ws, defn)
+    return {"ok": True, "template": meta, **res}
+
+
 def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = None,
                   template: str | None = None, repin_scope: bool = False) -> dict:
     ws = Path(ws)
@@ -184,8 +419,7 @@ def init_pipeline(ws: Path, *, name: str | None = None, profile: dict | None = N
         pfile = pipeline_def_path(ws)
         upgraded = False
         if template:
-            tpath = Path(template).expanduser()
-            defn = _read_json_file(tpath, "pipeline template")
+            defn, _tmeta = resolve_template(ws, template)
             stages.validate_pipeline(defn, reg)
             pfile.write_text(json.dumps(defn, indent=2, ensure_ascii=False) + "\n",
                              encoding="utf-8")
@@ -873,18 +1107,20 @@ def _run_command_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
     cmd = command if isinstance(command, str) else [str(x) for x in command]
     shell = isinstance(command, str)
     cwd = config.get("cwd") or str(ws)
-    try:
-        proc = subprocess.run(cmd, shell=shell, cwd=cwd, env=prepared["env"],
-                              capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=prepared["timeout"])
-    except subprocess.TimeoutExpired:
+    r = _run_process(ws, run, cmd, cwd=cwd, env=prepared["env"],
+                     timeout=prepared["timeout"], shell=shell)
+    if r["error"] is not None:
+        return {"status": "failed", "reason": f"adapter error: {r['error']}",
+                "artifacts": [], "usage": {}}
+    if r["stopped"]:
+        return {"status": "stopped", "reason": "stopped by operator",
+                "artifacts": [], "usage": {}}
+    if r["timed_out"]:
         return {"status": "failed", "reason": f"adapter timeout after {prepared['timeout']}s",
                 "artifacts": [], "usage": {}}
-    except OSError as exc:
-        return {"status": "failed", "reason": f"adapter error: {exc}", "artifacts": [], "usage": {}}
-    if proc.returncode != 0:
+    if r["returncode"] != 0:
         return {"status": "failed",
-                "reason": f"adapter exit {proc.returncode}: {_tail(proc.stderr)}",
+                "reason": f"adapter exit {r['returncode']}: {_tail(r['stderr'])}",
                 "artifacts": [], "usage": {}}
     if not output_path.is_file():
         return {"status": "failed", "reason": "adapter wrote no output file",
@@ -1036,25 +1272,24 @@ def _run_agent_adapter(con, ws: Path, run: dict, manifest: dict, config: dict,
     if auto:
         cmd += ["--auto"]
     cmd.append(prompt)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    try:
-        proc = subprocess.run(cmd, cwd=config.get("cwd") or str(ws), env=prepared["env"],
-                              capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=prepared["timeout"],
-                              creationflags=flags)
-    except subprocess.TimeoutExpired:
+    r = _run_process(ws, run, cmd, cwd=config.get("cwd") or str(ws),
+                     env=prepared["env"], timeout=prepared["timeout"])
+    if r["error"] is not None:
+        return {"status": "failed", "reason": f"agent error: {r['error']}",
+                "artifacts": [], "usage": {}}
+    parsed = _parse_opencode_stream(r["stdout"])
+    stream_usage = {k: parsed[k] for k in ("tokens", "calls", "turns") if parsed.get(k)}
+    if r["stopped"]:
+        return {"status": "stopped", "reason": "stopped by operator",
+                "artifacts": [], "usage": stream_usage}
+    if r["timed_out"]:
         return {"status": "failed",
                 "reason": f"agent timeout after {prepared['timeout']}s",
-                "artifacts": [], "usage": {}}
-    except OSError as exc:
-        return {"status": "failed", "reason": f"agent error: {exc}",
-                "artifacts": [], "usage": {}}
-    parsed = _parse_opencode_stream(proc.stdout)
-    stream_usage = {k: parsed[k] for k in ("tokens", "calls", "turns") if parsed.get(k)}
-    if proc.returncode != 0:
-        detail = parsed.get("last_error") or _tail(proc.stderr) or _tail(proc.stdout)
+                "artifacts": [], "usage": stream_usage}
+    if r["returncode"] != 0:
+        detail = parsed.get("last_error") or _tail(r["stderr"]) or _tail(r["stdout"])
         return {"status": "failed",
-                "reason": f"agent exit {proc.returncode}: {detail}"[:400],
+                "reason": f"agent exit {r['returncode']}: {detail}"[:400],
                 "artifacts": [], "usage": stream_usage}
     if not output_path.is_file():
         return {"status": "failed", "reason": "agent wrote no output file",
@@ -1391,7 +1626,12 @@ def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
     to_run = [u for u in unit_rows if u["status"] in _RETRYABLE_UNITS]
     processed = 0
     pause_reason = ""
+    stop_flag = False
     for unit in to_run:
+        if _stop_requested(ws, run.get("pipeline_run_id")):
+            pause_reason = "stopped by operator"
+            stop_flag = True
+            break
         pause_reason = _check_budget(run, budget, usage, processed_now=processed,
                                      max_units=max_units)
         if pause_reason:
@@ -1414,6 +1654,19 @@ def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
             res = {"status": "failed", "reason": f"internal error: {exc}"[:400],
                    "artifacts": [], "usage": {}}
         unit_status = res.get("status") or "done"
+        if unit_status == "stopped":
+            # Operator stop: drop partial artifacts, keep the unit pending for resume.
+            con.rollback()
+            _save_stage_run(con, run["id"], status="stopped", usage=usage,
+                            pause_reason="stopped by operator")
+            con.commit()
+            run = _get_stage_run(con, run["id"])
+            con.execute(
+                "INSERT INTO events(ts, actor, action, detail) VALUES (?,?,?,?)",
+                (db.now(), "pipeline", "pipeline.stopped",
+                 f"{run['id']} reason=stopped by operator"))
+            con.commit()
+            return run
         produced = [str(x) for x in (res.get("artifacts") or [])]
         unit_input_ids = [unit_artifact["artifact_id"]] if unit_artifact else []
         cov_id = _coverage(con, run, unit["unit_key"], unit_status,
@@ -1443,19 +1696,26 @@ def _execute_stage_run(con, ws: Path, run: dict, manifest: dict, entry: dict,
              f"artifacts={len(produced)} ms={int((db.now() - before) * 1000)}"))
         con.commit()
         processed += 1
+        if _stop_requested(ws, run.get("pipeline_run_id")):
+            pause_reason = "stopped by operator"
+            stop_flag = True
+            break
 
     pending = con.execute(
         "SELECT COUNT(*) AS c FROM stage_units WHERE run_id=? AND status='pending'",
         (run["id"],)).fetchone()["c"]
     run = _get_stage_run(con, run["id"])
     if pending:
-        reason = pause_reason or "paused"
-        _save_stage_run(con, run["id"], status="paused", usage=usage, pause_reason=reason)
+        stop_now = stop_flag or _stop_requested(ws, run.get("pipeline_run_id"))
+        reason = "stopped by operator" if stop_now else (pause_reason or "paused")
+        status = "stopped" if stop_now else "paused"
+        _save_stage_run(con, run["id"], status=status, usage=usage, pause_reason=reason)
         con.commit()
         run = _get_stage_run(con, run["id"])
+        action = "pipeline.stopped" if status == "stopped" else "pipeline.stage_paused"
         con.execute(
             "INSERT INTO events(ts, actor, action, detail) VALUES (?,?,?,?)",
-            (db.now(), "pipeline", "pipeline.stage_paused",
+            (db.now(), "pipeline", action,
              f"{run['id']} reason={reason} pending={pending}"))
         con.commit()
         return run
@@ -1548,6 +1808,7 @@ def _stage_result_row(con, stage_id: str, state: dict | None) -> dict:
             out["usage"] = run.get("usage") or {}
             out["budget"] = run.get("budget") or {}
             out["promotion"] = run.get("promotion") or {}
+            out["model"] = str((run.get("config") or {}).get("model") or "")
             out["pause_reason"] = run.get("pause_reason") or out["pause_reason"]
             rows = con.execute(
                 "SELECT status, COUNT(*) AS c FROM stage_units WHERE run_id=? GROUP BY status",
@@ -1615,15 +1876,32 @@ def _summary_output(con, prid: str) -> dict:
     return pipeline_summary(con, prid)
 
 
+def _apply_model_override(eff_config: dict, model: str | None,
+                          stage_models: dict | None, entry: dict) -> dict:
+    out = dict(eff_config or {})
+    if model and str(model).strip():
+        out["model"] = str(model).strip()
+    if isinstance(stage_models, dict):
+        sm = stage_models.get(entry.get("id"))
+        if sm in (None, ""):
+            sm = stage_models.get(entry.get("module"))
+        if sm not in (None, "") and str(sm).strip():
+            out["model"] = str(sm).strip()
+    return out
+
+
 def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                  only_stage: str | None = None,
                  input_release_ids: list[str] | None = None,
                  config_override: dict | None = None,
                  max_units: int | None = None,
                  resume_pipeline_id: str | None = None,
-                 budget_overrides: dict | None = None) -> dict:
+                 budget_overrides: dict | None = None,
+                 model: str | None = None,
+                 stage_models: dict | None = None) -> dict:
     ws = Path(ws)
     con = db.connect_workspace(ws)
+    active_prid = ""
     try:
         registry = stages.load_registry(ws)
         standalone = False
@@ -1708,12 +1986,24 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                  "running", "", "{}", ts, ts))
             con.commit()
 
+        active_prid = prid
+        with _ACTIVE_RUNS_LOCK:
+            _ACTIVE_RUNS.add(prid)
+        if resume_pipeline_id:
+            _clear_stop(ws, prid)
+            _save_pipeline_run(con, prid, status="running")
+            con.commit()
         entries = list(defn.get("stages") or [])
         for idx, entry in enumerate(entries):
             stage_id = entry["id"]
             state = stage_state.get(stage_id)
             if state and state.get("status") in ("completed", "completed_with_gaps"):
                 continue
+            if _stop_requested(ws, prid):
+                _save_pipeline_run(con, prid, status="stopped", current_stage=stage_id,
+                                   stage_runs=stage_state)
+                con.commit()
+                return {"ok": True, **_summary_output(con, prid)}
             manifest = _manifest_for(entry, registry)
             if state and state.get("run_id"):
                 run = _get_stage_run(con, state["run_id"])
@@ -1722,6 +2012,23 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                                              "release_id": run["release_id"],
                                              "status": run["status"]}
                     continue
+                if resume_pipeline_id and (model or stage_models or
+                                           isinstance(config_override, dict)):
+                    merged = run.get("config") or {}
+                    if isinstance(config_override, dict):
+                        ov = config_override.get(stage_id,
+                                                 config_override.get(entry["module"]))
+                        if isinstance(ov, dict):
+                            merged = _deep_merge(merged, ov)
+                    merged = _apply_model_override(merged, model, stage_models, entry)
+                    if merged != (run.get("config") or {}):
+                        con.execute(
+                            "UPDATE stage_runs SET config_json=?, config_digest=?, "
+                            "updated_at=? WHERE id=?",
+                            (artifacts.canonical_json(merged), _sha_digest(merged),
+                             db.now(), run["id"]))
+                        con.commit()
+                        run = _get_stage_run(con, run["id"])
                 run = _execute_stage_run(con, ws, run, manifest, entry, prog,
                                          max_units=max_units,
                                          budget_overrides=budget_overrides,
@@ -1745,6 +2052,7 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                         ov = config_override.get(stage_id, config_override.get(entry["module"]))
                         if isinstance(ov, dict):
                             eff_config = _deep_merge(eff_config, ov)
+                eff_config = _apply_model_override(eff_config, model, stage_models, entry)
                 # CLI budget overrides apply to a new pipeline run only; on resume they
                 # adjust the resume branch above, not fresh downstream stages.
                 budget = _effective_budget(
@@ -1761,6 +2069,11 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
                 "status": run["status"], "pause_reason": run.get("pause_reason", ""),
             }
             con.commit()
+            if run["status"] == "stopped":
+                _save_pipeline_run(con, prid, status="stopped", current_stage=stage_id,
+                                   stage_runs=stage_state)
+                con.commit()
+                return {"ok": True, **_summary_output(con, prid)}
             if run["status"] in ("paused", "awaiting_human"):
                 _save_pipeline_run(con, prid, status=run["status"],
                                    current_stage=stage_id, stage_runs=stage_state)
@@ -1777,6 +2090,65 @@ def run_pipeline(ws: Path, *, pipeline_id: str | None = None,
         _save_pipeline_run(con, prid, status="completed", stage_runs=stage_state)
         con.commit()
         return {"ok": True, **_summary_output(con, prid)}
+    finally:
+        if active_prid:
+            with _ACTIVE_RUNS_LOCK:
+                _ACTIVE_RUNS.discard(active_prid)
+            _clear_stop(ws, active_prid)
+        con.close()
+
+
+def request_stop(ws: Path, pipeline_run_id: str) -> dict:
+    """Request a running pipeline run to stop; kills active adapter subprocesses."""
+    ws = Path(ws)
+    prid = str(pipeline_run_id or "").strip()
+    if not prid:
+        raise db.VouchError("pipeline_run_id is required")
+    con = db.connect_workspace(ws)
+    try:
+        prow = _get_pipeline_run(con, prid)
+        prid = prow["id"]
+        with _ACTIVE_RUNS_LOCK:
+            active = prid in _ACTIVE_RUNS
+        status = prow.get("status") or ""
+        if active or status == "running":
+            marker = _stop_marker_path(ws, prid)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(db.now()), encoding="utf-8")
+        with _ACTIVE_PROCS_LOCK:
+            procs = list(_ACTIVE_PROCS.get(prid) or [])
+        for proc in procs:
+            _terminate_proc(proc)
+        killed = len(procs)
+        if not active and status in ("running", "paused", "awaiting_human"):
+            now = db.now()
+            with con:
+                con.execute(
+                    "UPDATE stage_runs SET status='stopped', pause_reason=?, updated_at=? "
+                    "WHERE pipeline_run_id=? AND status IN ('running','paused','awaiting_human')",
+                    ("stopped by operator", now, prid))
+                new_state = {}
+                for sid, st in (prow.get("stage_runs") or {}).items():
+                    st = dict(st or {})
+                    if st.get("status") in ("running", "paused", "awaiting_human"):
+                        st["status"] = "stopped"
+                        st["pause_reason"] = "stopped by operator"
+                    new_state[sid] = st
+                _save_pipeline_run(con, prid, status="stopped", stage_runs=new_state)
+                con.execute(
+                    "INSERT INTO events(ts, actor, action, detail) VALUES (?,?,?,?)",
+                    (now, "operator", "pipeline.stop_requested",
+                     f"{prid} stopped by operator (inactive run reconciled)"))
+            status = "stopped"
+            prow = _get_pipeline_run(con, prid)
+        return {
+            "ok": True,
+            "pipeline_run_id": prid,
+            "requested": True,
+            "active": active,
+            "processes_signalled": killed,
+            "status": status if active else prow.get("status", status),
+        }
     finally:
         con.close()
 

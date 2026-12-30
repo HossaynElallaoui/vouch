@@ -2600,7 +2600,7 @@
   }
 
   // ---- pipeline + knowledge ------------------------------------------------
-  const PIPELINE_PILL = { completed: "pill-green", completed_with_gaps: "pill-amber", paused: "pill-amber", awaiting_human: "pill-purple", running: "pill-cyan", failed: "pill-red", not_started: "pill-muted" };
+  const PIPELINE_PILL = { completed: "pill-green", completed_with_gaps: "pill-amber", paused: "pill-amber", awaiting_human: "pill-purple", running: "pill-cyan", stopped: "pill-red", failed: "pill-red", not_started: "pill-muted" };
   function pipelinePill(status) {
     return `<span class="pill ${PIPELINE_PILL[status] || "pill-muted"}">${esc(status || "?")}</span>`;
   }
@@ -2676,6 +2676,21 @@
     if (form) form.hidden = !!program;
     const nameInput = $("#pipeline-init-name");
     if (nameInput && !nameInput.value) nameInput.value = (state.summary && state.summary.name) || "";
+    const templates = p.templates || [];
+    const templateOptions = templates.map(t => `<option value="${attr(t.id)}">${esc(t.title || t.id)} · v${esc(t.version || "?")} · ${Number(t.stage_count) || (t.stages || []).length} stages${t.builtin ? " (built-in)" : " (workspace)"}</option>`).join("");
+    const initTplSel = $("#pipeline-init-template");
+    if (initTplSel) {
+      const prevTpl = initTplSel.value;
+      initTplSel.innerHTML = `<option value="">default (installed)</option>` + templateOptions;
+      initTplSel.value = templates.some(t => t.id === prevTpl) ? prevTpl : "";
+    }
+    const tplSel = $("#pipeline-template-select");
+    if (tplSel) {
+      const prevTpl = tplSel.value || ((p.pipeline && p.pipeline.id) || "");
+      tplSel.innerHTML = templateOptions || `<option value="">no templates available</option>`;
+      if (templates.some(t => t.id === prevTpl)) tplSel.value = prevTpl;
+      else if (templates.length) tplSel.value = templates[0].id;
+    }
     setText("#pipeline-program-hint", p.definition_error
       ? "definition error"
       : (p.initialized ? (p.scope_drift ? "scope drift — refresh scope" : "workspace ready") : "not initialized"));
@@ -2721,8 +2736,9 @@
         const methLine = meth.phase || skills
           ? `<div class="pipeline-stage-wire">methodology: ${esc(meth.phase || "—")}${skills ? ` · skills: ${esc(skills)}` : ""}${meth.contexts && meth.contexts.length ? ` · contexts: ${esc(meth.contexts.join(", "))}` : ""}</div>`
           : "";
+        const stModel = (st.config && st.config.model) || "";
         return `<div class="pipeline-stage-row">
-          <div class="pipeline-stage-head"><span class="pill pill-cyan">${idx + 1}</span><span class="pipeline-stage-name">${esc(st.id)}</span><span class="pill pill-muted">${esc(st.module)}@${esc(st.version || (mod && mod.version) || "?")}</span>${mod && mod.adapter ? `<span class="pill pill-muted">${esc(mod.adapter)}</span>` : ""}${mod && mod.unit_source ? `<span class="pill pill-muted">units: ${esc(mod.unit_source)}</span>` : ""}</div>
+          <div class="pipeline-stage-head"><span class="pill pill-cyan">${idx + 1}</span><span class="pipeline-stage-name">${esc(st.id)}</span><span class="pill pill-muted">${esc(st.module)}@${esc(st.version || (mod && mod.version) || "?")}</span>${mod && mod.adapter ? `<span class="pill pill-muted">${esc(mod.adapter)}</span>` : ""}${mod && mod.unit_source ? `<span class="pill pill-muted">units: ${esc(mod.unit_source)}</span>` : ""}${stModel ? `<span class="pill pill-green" title="stage model">model: ${esc(stModel)}</span>` : ""}</div>
           <div class="pipeline-stage-wire">inputs: ${esc(wires)}${outs ? ` · outputs: ${esc(outs)}` : ""}</div>
           ${methLine}
         </div>`;
@@ -2760,20 +2776,22 @@
       setHtml("#pipeline-runs", `<div class="pipeline-empty">No pipeline runs yet. Initialize the program, then press Run pipeline (or run a stage standalone from an exported release bundle).</div>`);
     } else {
       setHtml("#pipeline-runs", runs.map(run => {
-        const canResume = run.status === "paused" || run.status === "awaiting_human";
+        const canResume = run.status === "paused" || run.status === "awaiting_human" || run.status === "stopped";
+        const canStop = run.status === "running";
         const stagesHtml = (run.stages || []).map(s => {
           const u = s.usage || {};
           const units = Object.entries(s.units || {}).map(([k, v]) => `${k} ${v}`).join(" · ") || "—";
           const usage = `tok ${Number(u.tokens) || 0} · calls ${Number(u.calls) || 0}${u.knowledge_calls ? ` · intel ${u.knowledge_calls}` : ""}${u.wall_seconds ? ` · ${Number(u.wall_seconds).toFixed(1)}s` : ""}`;
           const rel = s.release_id ? `<button class="mini-btn" data-pipeline-release-show="${attr(s.release_id)}">${esc(shortId(s.release_id, 14))}</button>` : "—";
-          return `<tr><td><span class="mono">${esc(s.stage_id)}</span></td><td>${pipelinePill(s.status)}${s.pause_reason ? `<div class="hint">${esc(s.pause_reason)}</div>` : ""}</td><td>${esc(units)}</td><td class="mono" style="font-size:10px">${esc(usage)}</td><td>${rel}</td></tr>`;
+          return `<tr><td><span class="mono">${esc(s.stage_id)}</span>${s.model ? `<div class="hint" title="stage model">${esc(s.model)}</div>` : ""}</td><td>${pipelinePill(s.status)}${s.pause_reason ? `<div class="hint">${esc(s.pause_reason)}</div>` : ""}</td><td>${esc(units)}</td><td class="mono" style="font-size:10px">${esc(usage)}</td><td>${rel}</td></tr>`;
         }).join("");
         const pendN = (run.pending_decisions || []).filter(x => x.status === "pending").length;
         return `<div class="pipeline-run">
           <div class="pipeline-run-head"><div><span class="pipeline-run-id">${esc(run.id)}</span> ${pipelinePill(run.status)} <span class="pill pill-muted">${esc(run.pipeline_id || "?")}</span></div><span class="hint">${esc(fmtDate(run.created_at))}${run.current_stage ? ` · stage ${esc(run.current_stage)}` : ""}</span></div>
           <table class="pipeline-run-stages"><thead><tr><th>Stage</th><th>Status</th><th>Units</th><th>Usage</th><th>Release</th></tr></thead><tbody>${stagesHtml || `<tr><td colspan="5" class="hint">no stages recorded yet</td></tr>`}</tbody></table>
           <div class="pipeline-run-actions">
-            ${canResume ? `<button class="btn btn-primary btn-sm" data-pipeline-resume="${attr(run.id)}">▶ Resume ${run.status === "awaiting_human" ? "(after decisions)" : "paused run"}</button>` : ""}
+            ${canResume ? `<button class="btn btn-primary btn-sm" data-pipeline-resume="${attr(run.id)}">▶ Resume ${run.status === "awaiting_human" ? "(after decisions)" : run.status === "stopped" ? "stopped run" : "paused run"}</button>` : ""}
+            ${canStop ? `<button class="btn btn-danger btn-sm" data-pipeline-stop="${attr(run.id)}">■ Stop run</button>` : ""}
             ${pendN ? `<span class="pill pill-purple">${pendN} pending decision${pendN === 1 ? "" : "s"}</span>` : ""}
           </div>
         </div>`;
@@ -2891,8 +2909,37 @@
       budget_tokens: $("#pipeline-init-tokens").value,
       budget_calls: $("#pipeline-init-calls").value,
       budget_wall_seconds: $("#pipeline-init-wall").value,
+      template: ($("#pipeline-init-template") && $("#pipeline-init-template").value) || "",
     };
     await runPipelineAction("pipeline.init", args, btn, "Initializing…");
+  }
+
+  async function pipelineApplyTemplate(btn) {
+    const sel = $("#pipeline-template-select");
+    const tpl = (sel && sel.value) || "";
+    if (!tpl) { toast("Select a pipeline template first.", "warn"); return; }
+    if (!window.confirm(`Install pipeline template "${tpl}" into this workspace?`)) return;
+    await runPipelineAction("pipeline.install_template", { template: tpl }, btn, "Installing…");
+  }
+
+  async function pipelineStop(btn) {
+    const prid = btn.dataset.pipelineStop;
+    if (!prid) return;
+    if (!window.confirm(`Stop pipeline run ${prid}? Running adapter work for its current unit is killed; remaining units stay pending so you can resume later.`)) return;
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = "Stopping…";
+    try {
+      const res = await callTool("pipeline.stop", { pipeline_run_id: prid });
+      showPipelineOutput(res);
+      if (res && res.ok) toast("Stop requested for " + prid, "warn");
+      else toast(toolErrorText(res), "error");
+      await refreshPipeline().catch(() => {});
+    } catch (e) {
+      showPipelineOutput({ ok: false, stderr: e.message || String(e) });
+      toast(e.message || String(e), "error");
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+    }
   }
 
   async function pipelineScopeRefresh(btn) {
@@ -2944,9 +2991,74 @@
     finally { if (btn.isConnected) btn.disabled = false; }
   }
 
+  function pipelineModelOptions(selected, emptyLabel) {
+    const pool = allowedModels();
+    const models = pool.length ? pool : state.models.slice();
+    const sel = String(selected || "");
+    let html = `<option value="">${esc(emptyLabel || "— keep current / stage default —")}</option>`;
+    if (sel) html += `<option value="${attr(sel)}" selected>${esc(sel)}</option>`;
+    for (const m of models) {
+      if (m === sel) continue;
+      html += `<option value="${attr(m)}">${esc(m)}</option>`;
+    }
+    return html;
+  }
+
+  async function openPipelineResumeModal(runId) {
+    if (!state.models.length) { try { await loadAgentsAndModels(); } catch (e) {} }
+    const run = ((state.pipeline && state.pipeline.runs) || []).find(r => r.id === runId) || {};
+    const pendingStages = (run.stages || []).filter(s => !["completed", "completed_with_gaps"].includes(s.status));
+    const stageRows = (pendingStages.length ? pendingStages : (state.pipeline && state.pipeline.pipeline && state.pipeline.pipeline.stages) || [])
+      .map(s => `<label class="field"><span>Model · ${esc(s.stage_id || s.id)}${s.status ? ` (${esc(s.status)})` : ""}</span><select data-resume-model-stage="${attr(s.stage_id || s.id)}">${pipelineModelOptions("", "— keep stage model —")}</select></label>`).join("");
+    openModal(`Resume pipeline ${runId}`,
+      `<p class="fine">Resume paused/stopped/awaiting-human stages. Remaining work units stay idempotent; completed units are skipped. Pick a model to override the stage config for the remaining work.</p>
+       ${stageRows ? `<div class="form-grid2">${stageRows}</div>` : ""}
+       <label class="field"><span>Model for remaining stages (overrides per-stage if set)</span><select id="modal-resume-model">${pipelineModelOptions("", "— keep current models —")}</select></label>
+       <div class="form-grid2">
+         <label class="field"><span>Max units (pause after N)</span><input id="modal-resume-max-units" type="number" min="1"></label>
+         <label class="field"><span>Budget tokens override</span><input id="modal-resume-budget-tokens" type="number" min="0"></label>
+         <label class="field"><span>Budget calls override</span><input id="modal-resume-budget-calls" type="number" min="0"></label>
+         <label class="field"><span>Wall seconds override</span><input id="modal-resume-wall" type="number" min="0"></label>
+       </div>`,
+      [
+        { label: "Cancel", cls: "btn-ghost", onClick: closeModal },
+        { label: "▶ Resume pipeline", cls: "btn-primary", id: "modal-pipeline-resume-go", onClick: async (btn) => {
+          const stageModels = {};
+          $$("#modal-body [data-resume-model-stage]").forEach(sel => {
+            if (sel.value) stageModels[sel.dataset.resumeModelStage] = sel.value;
+          });
+          const args = {
+            pipeline_run_id: runId,
+            model: ($("#modal-resume-model") || {}).value || "",
+            stage_models: stageModels,
+            max_units: ($("#modal-resume-max-units") || {}).value || "",
+            budget_tokens: ($("#modal-resume-budget-tokens") || {}).value || "",
+            budget_calls: ($("#modal-resume-budget-calls") || {}).value || "",
+            budget_wall_seconds: ($("#modal-resume-wall") || {}).value || "",
+          };
+          btn.disabled = true; btn.textContent = "Resuming…";
+          try {
+            const res = await callTool("pipeline.resume", args);
+            showPipelineOutput(res);
+            if (res && res.ok) {
+              const st = (res.data && res.data.status) || "ok";
+              toast(`Pipeline resume: ${st}.`, st === "completed" || st === "completed_with_gaps" ? "ok" : "warn");
+              closeModal();
+              await refreshPipeline().catch(() => {});
+              await refreshSummary().catch(() => {});
+            } else toast(toolErrorText(res), "error");
+          } catch (e) {
+            showPipelineOutput({ ok: false, stderr: e.message || String(e) });
+            toast(e.message || String(e), "error");
+          } finally {
+            if (btn.isConnected) { btn.disabled = false; btn.textContent = "▶ Resume pipeline"; }
+          }
+        } },
+      ]);
+  }
+
   async function pipelineResume(btn) {
-    await runPipelineAction("pipeline.resume", { pipeline_run_id: btn.dataset.pipelineResume },
-      btn, "Resuming…");
+    return openPipelineResumeModal(btn.dataset.pipelineResume);
   }
 
   function openPipelineDefineModal() {
@@ -2977,11 +3089,22 @@
 
   function openPipelineRunModal() {
     const mods = ((state.pipeline && state.pipeline.stage_modules) || []);
+    const defStages = ((state.pipeline && state.pipeline.pipeline && state.pipeline.pipeline.stages) || []);
     const options = [`<option value="">Full installed pipeline</option>`]
       .concat(mods.map(m => `<option value="${attr(m.id)}">standalone: ${esc(m.id)}@${esc(m.version)} — ${esc(m.title || "")}</option>`)).join("");
+    const stageModelRows = defStages.map(st => {
+      const cur = (st.config && st.config.model) || "";
+      return `<label class="field"><span>Model · ${esc(st.id)}${cur ? ` (stage: ${esc(cur)})` : ""}</span><select data-run-model-stage="${attr(st.id)}">${pipelineModelOptions("", "— keep stage model —")}</select></label>`;
+    }).join("");
+    const modelHint = state.models.length
+      ? `${state.models.length} model(s) available${allowedModels().length !== state.models.length ? ` (${allowedModels().length} enabled in settings)` : ""}`
+      : "No models loaded — set a model string via config override.";
     openModal("Run pipeline",
       `<div class="field"><span>Stage (blank = full pipeline, or one standalone stage)</span><select id="modal-pipeline-stage">${options}</select></div>
        <label class="field"><span>Standalone input releases (one release id or exported bundle path per line)</span><textarea id="modal-pipeline-inputs" rows="2" placeholder="rel_... or C:\\path\\bundle.json"></textarea></label>
+       <label class="field"><span>Model for all agent stages (overrides per-stage if set)</span><select id="modal-pipeline-model">${pipelineModelOptions("", "— keep configured stage models —")}</select></label>
+       ${stageModelRows ? `<div class="form-grid2">${stageModelRows}</div>` : ""}
+       <p class="fine">${esc(modelHint)}. Per-stage picks win over the global model; empty leaves the stage config untouched.</p>
        <label class="field"><span>Config override JSON (stage-id → config; standalone stage config)</span><textarea id="modal-pipeline-config" rows="5" class="mono" style="font-size:11px" placeholder='{"dast":{"command":["..."]}}'></textarea></label>
        <div class="form-grid2">
          <label class="field"><span>Max units (pause after N)</span><input id="modal-pipeline-max-units" type="number" min="1"></label>
@@ -2998,10 +3121,16 @@
           if (cfgTxt) {
             try { cfg = JSON.parse(cfgTxt); } catch (e) { toast("Config JSON invalid: " + e.message, "error"); return; }
           }
+          const stageModels = {};
+          $$("#modal-body [data-run-model-stage]").forEach(sel => {
+            if (sel.value) stageModels[sel.dataset.runModelStage] = sel.value;
+          });
           const args = {
             stage: $("#modal-pipeline-stage").value || "",
             input_release: $("#modal-pipeline-inputs").value || "",
             config: cfg,
+            model: ($("#modal-pipeline-model") || {}).value || "",
+            stage_models: stageModels,
             max_units: $("#modal-pipeline-max-units").value || "",
             budget_tokens: $("#modal-pipeline-budget-tokens").value || "",
             budget_calls: $("#modal-pipeline-budget-calls").value || "",
@@ -3334,6 +3463,7 @@
     $("#btn-pipeline-validate").addEventListener("click", (e) => pipelineValidate(e.currentTarget));
     $("#btn-pipeline-define").addEventListener("click", openPipelineDefineModal);
     $("#btn-pipeline-run").addEventListener("click", openPipelineRunModal);
+    $("#btn-pipeline-template-apply").addEventListener("click", (e) => pipelineApplyTemplate(e.currentTarget));
     $$("#pipeline-artifact-seg .seg-btn").forEach(b => b.addEventListener("click", () => {
       state.pipelineArtifactPane = b.dataset.pane === "releases" ? "releases" : "artifacts";
       renderPipeline();
@@ -3346,6 +3476,8 @@
       const t = e.target; if (!t || !t.closest) return;
       const resume = t.closest("[data-pipeline-resume]");
       if (resume) { pipelineResume(resume); return; }
+      const stop = t.closest("[data-pipeline-stop]");
+      if (stop) { pipelineStop(stop); return; }
       const rel = t.closest("[data-pipeline-release-show]");
       if (rel) { showPipelineRelease(rel.dataset.pipelineReleaseShow); return; }
       const art = t.closest("[data-pipeline-artifact-show]");

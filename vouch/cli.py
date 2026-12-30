@@ -644,6 +644,22 @@ def _budget_overrides(args) -> dict:
     return out
 
 
+def _stage_model_overrides(values) -> dict:
+    out = {}
+    for item in values or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if "=" not in text:
+            raise db.VouchError(f"--stage-model must be STAGE=MODEL, got {text!r}")
+        stage_id, model = text.split("=", 1)
+        stage_id, model = stage_id.strip(), model.strip()
+        if not stage_id or not model:
+            raise db.VouchError(f"--stage-model must be STAGE=MODEL, got {text!r}")
+        out[stage_id] = model
+    return out
+
+
 def cmd_pipeline_init(args) -> int:
     ws = _workspace(args)
     profile: dict = {}
@@ -756,6 +772,12 @@ def cmd_pipeline_stages(args) -> int:
     return 0
 
 
+def cmd_pipeline_templates(args) -> int:
+    ws = _workspace(args, required=False)
+    _out({"templates": pipeline.list_templates(ws)})
+    return 0
+
+
 def cmd_pipeline_run(args) -> int:
     ws = _workspace(args)
     cfg = None
@@ -766,19 +788,34 @@ def cmd_pipeline_run(args) -> int:
         ws, pipeline_id=args.pipeline, only_stage=args.stage,
         input_release_ids=list(args.input_release or []),
         config_override=cfg if isinstance(cfg, dict) else None,
-        max_units=args.max_units, budget_overrides=overrides or None)
+        max_units=args.max_units, budget_overrides=overrides or None,
+        model=getattr(args, "model", None),
+        stage_models=_stage_model_overrides(getattr(args, "stage_model", None)))
     _out(res)
     return 0 if res.get("ok") else 1
 
 
 def cmd_pipeline_resume(args) -> int:
     ws = _workspace(args)
+    cfg = None
+    if getattr(args, "config", None):
+        cfg = _read_json_path(args.config, "pipeline resume config")
     overrides = _budget_overrides(args)
     res = pipeline.run_pipeline(
         ws, resume_pipeline_id=args.pipeline_run_id,
-        max_units=args.max_units, budget_overrides=overrides or None)
+        max_units=args.max_units, budget_overrides=overrides or None,
+        config_override=cfg if isinstance(cfg, dict) else None,
+        model=getattr(args, "model", None),
+        stage_models=_stage_model_overrides(getattr(args, "stage_model", None)))
     _out(res)
     return 0 if res.get("ok") else 1
+
+
+def cmd_pipeline_stop(args) -> int:
+    ws = _workspace(args)
+    res = pipeline.request_stop(ws, args.pipeline_run_id)
+    _out(res)
+    return 0
 
 
 def cmd_pipeline_status(args) -> int:
@@ -1203,7 +1240,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = pisub.add_parser("init", parents=[common],
                           help="pin program identity + scope snapshot and install pipeline.json")
     sp.add_argument("--name", default=None)
-    sp.add_argument("--template", default=None, help="pipeline definition JSON to install")
+    sp.add_argument("--template", default=None,
+                    help="template id (default-web|recon-web|assess-web or workspace template) or pipeline definition JSON to install")
     sp.add_argument("--rate-rps", type=float, default=None, dest="rate_rps")
     sp.add_argument("--concurrency", type=int, default=None)
     sp.add_argument("--budget-tokens", type=int, default=None, dest="budget_tokens")
@@ -1226,6 +1264,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_pipeline_scope_refresh)
     sp = pisub.add_parser("stages", parents=[common], help="list stage modules in the registry")
     sp.set_defaults(func=cmd_pipeline_stages)
+    sp = pisub.add_parser("templates", parents=[common],
+                          help="list built-in and workspace pipeline templates")
+    sp.set_defaults(func=cmd_pipeline_templates)
     sp = pisub.add_parser("run", parents=[common],
                           help="run the pipeline (or one standalone --stage)")
     sp.add_argument("--pipeline", default=None)
@@ -1235,18 +1276,32 @@ def build_parser() -> argparse.ArgumentParser:
                     help="standalone input: release id or exported bundle file (repeatable)")
     sp.add_argument("--config", default=None,
                     help="JSON config override file (stage-id -> config, or stage config standalone)")
+    sp.add_argument("--model", default=None,
+                    help="model override for all agent-adapter stages (e.g. opencode/big-pickle)")
+    sp.add_argument("--stage-model", action="append", default=[], dest="stage_model",
+                    metavar="STAGE=MODEL", help="per-stage model override (repeatable)")
     sp.add_argument("--max-units", type=int, default=None, dest="max_units")
     sp.add_argument("--budget-tokens", type=int, default=None, dest="budget_tokens")
     sp.add_argument("--budget-calls", type=int, default=None, dest="budget_calls")
     sp.add_argument("--wall-seconds", type=int, default=None, dest="wall_seconds")
     sp.set_defaults(func=cmd_pipeline_run)
-    sp = pisub.add_parser("resume", parents=[common], help="resume a paused pipeline run")
+    sp = pisub.add_parser("resume", parents=[common], help="resume a paused/stopped pipeline run")
     sp.add_argument("pipeline_run_id")
+    sp.add_argument("--config", default=None,
+                    help="JSON config override file for paused stages")
+    sp.add_argument("--model", default=None,
+                    help="model override for remaining agent-adapter stages")
+    sp.add_argument("--stage-model", action="append", default=[], dest="stage_model",
+                    metavar="STAGE=MODEL", help="per-stage model override (repeatable)")
     sp.add_argument("--max-units", type=int, default=None, dest="max_units")
     sp.add_argument("--budget-tokens", type=int, default=None, dest="budget_tokens")
     sp.add_argument("--budget-calls", type=int, default=None, dest="budget_calls")
     sp.add_argument("--wall-seconds", type=int, default=None, dest="wall_seconds")
     sp.set_defaults(func=cmd_pipeline_resume)
+    sp = pisub.add_parser("stop", parents=[common],
+                          help="stop a running pipeline run (kills active adapter subprocesses)")
+    sp.add_argument("pipeline_run_id")
+    sp.set_defaults(func=cmd_pipeline_stop)
     sp = pisub.add_parser("status", parents=[common], help="pipeline run status / overview")
     sp.add_argument("pipeline_run_id", nargs="?", default=None)
     sp.set_defaults(func=cmd_pipeline_status)

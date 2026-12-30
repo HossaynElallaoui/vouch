@@ -353,6 +353,84 @@ def test_pipeline(base: Path) -> None:
     assert bst2["marker"]["status"] == "completed"
     assert len((bws / "marker-counter.txt").read_text(encoding="utf-8").splitlines()) == 2
 
+    # --- pipeline templates registry: built-ins + workspace templates ---
+    tpls = jrun(pws, plib, "pipeline", "templates")
+    by_id = {t["id"]: t for t in tpls["templates"]}
+    assert {"default-web", "recon-web", "assess-web"} <= set(by_id), by_id
+    assert by_id["default-web"]["builtin"] is True and by_id["default-web"]["stage_count"] == 7
+    assert by_id["recon-web"]["stages"] == [
+        "osint", "js-grab", "js-analyze", "intel"], by_id["recon-web"]
+    assert by_id["assess-web"]["stages"] == [
+        "osint", "intel", "dast", "pentest", "triage"], by_id["assess-web"]
+    tws = base / "pipe-template"
+    tws.mkdir()
+    (tws / "scope.md").write_text("# Template\nIn scope: https://tpl.example.test\n",
+                                  encoding="utf-8")
+    tinit = jrun(tws, plib, "pipeline", "init", "--name", "Template Program",
+                 "--template", "recon-web")
+    assert tinit["pipeline"]["id"] == "recon-web"
+    assert tinit["pipeline"]["methodology"]["name"] == "bb-methodology"
+    assert [s["id"] for s in tinit["pipeline"]["stages"]] == [
+        "osint", "js-grab", "js-analyze", "intel"]
+    tdir = tws / ".vouch" / "pipeline" / "templates"
+    tdir.mkdir(parents=True, exist_ok=True)
+    quick = {"apiVersion": "pipeline/v1", "id": "quick-recon", "version": "1",
+             "title": "Quick recon",
+             "stages": [{"id": "osint", "module": "osint", "version": "1.0.0",
+                         "inputs": {}}]}
+    (tdir / "quick-recon.json").write_text(json.dumps(quick), encoding="utf-8")
+    tpls2 = {t["id"]: t for t in jrun(tws, plib, "pipeline", "templates")["templates"]}
+    assert tpls2["quick-recon"]["source"] == "workspace"
+    assert tpls2["quick-recon"]["stage_count"] == 1
+    tinit2 = jrun(tws, plib, "pipeline", "init", "--template", "quick-recon")
+    assert tinit2["pipeline"]["id"] == "quick-recon"
+    r = run(tws, plib, "pipeline", "init", "--template", "does-not-exist", expect=1)
+    assert "unknown pipeline template" in r.stderr, r.stderr
+
+    # --- model selection (global + per-stage), stop reconciliation, resume override ---
+    sws = base / "pipe-stop"
+    sws.mkdir()
+    (sws / "scope.md").write_text(
+        "In scope: https://s1.example.test https://s2.example.test\n", encoding="utf-8")
+    jrun(sws, plib, "pipeline", "init", "--name", "Stop Program", "--rate-rps", "1000")
+    sdir = sws / ".vouch" / "pipeline" / "stages"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "marker.json").write_text(json.dumps(marker_manifest), encoding="utf-8")
+    stop_def = {
+        "apiVersion": "pipeline/v1", "id": "stop-web", "version": "1",
+        "stages": [
+            {"id": "osint", "module": "osint", "version": "1.0.0", "inputs": {}},
+            {"id": "marker", "module": "marker", "version": "1.0.0",
+             "inputs": {"targets": [{"from": "osint", "port": "assets"}]},
+             "config": {"command": [sys.executable, str(marker_py)],
+                        "budget": {"tokens": 1000, "calls": 10, "wall_seconds": 30}}},
+        ],
+    }
+    sdef = base / "stop-pipeline.json"
+    sdef.write_text(json.dumps(stop_def), encoding="utf-8")
+    jrun(sws, plib, "pipeline", "define", str(sdef))
+    sr1 = jrun(sws, plib, "pipeline", "run", "--max-units", "1",
+               "--model", "opencode/global-model",
+               "--stage-model", "marker=opencode/stage-model")
+    assert sr1["status"] == "paused", sr1
+    sst = {s["stage_id"]: s for s in sr1["stages"]}
+    assert sst["marker"]["status"] == "paused", sst["marker"]
+    assert sst["marker"]["units"].get("done") == 1 and sst["marker"]["units"].get("pending") == 1
+    assert sst["marker"]["model"] == "opencode/stage-model", sst["marker"]
+    assert sst["osint"]["model"] == "opencode/global-model", sst["osint"]
+    srid = sr1["id"]
+    stop_res = jrun(sws, plib, "pipeline", "stop", srid)
+    assert stop_res["requested"] and stop_res["status"] == "stopped", stop_res
+    sstat = jrun(sws, plib, "pipeline", "status", srid)
+    assert sstat["status"] == "stopped"
+    assert {s["stage_id"]: s for s in sstat["stages"]}["marker"]["status"] == "stopped"
+    sr2 = jrun(sws, plib, "pipeline", "resume", srid, "--max-units", "1",
+               "--model", "opencode/resumed-model")
+    assert sr2["status"] == "completed", sr2
+    sst2 = {s["stage_id"]: s for s in sr2["stages"]}
+    assert sst2["marker"]["status"] == "completed"
+    assert sst2["marker"]["model"] == "opencode/resumed-model", sst2["marker"]
+
     # --- release export/import, digest verification, cross-program isolation ---
     osint_rel = None
     for s in r4["stages"]:
@@ -717,6 +795,24 @@ def test_pipeline(base: Path) -> None:
         r = dash_data.tool_action(uiws, "pipeline.define",
                                   {"definition": _stages.default_pipeline()})
         assert r["ok"] and r["data"]["ok"], r
+        # templates registry + install + model selection + stop tool bridge
+        assert any(t["id"] == "recon-web" for t in upp.get("templates") or []), upp.get("templates")
+        tpl_r = dash_data.tool_action(uiws, "pipeline.templates", {})
+        assert tpl_r["ok"] and any(t["id"] == "default-web" for t in tpl_r["data"]["templates"])
+        inst_r = dash_data.tool_action(uiws, "pipeline.install_template",
+                                       {"template": "recon-web"})
+        assert inst_r["ok"] and inst_r["data"]["validation"]["pipeline_id"] == "recon-web", inst_r
+        mr = dash_data.tool_action(uiws, "pipeline.run", {
+            "stage": "osint", "model": "opencode/global-model",
+            "stage_models": {"osint": "opencode/stage-model"}})
+        assert mr["ok"] and mr["data"]["status"] == "completed", mr
+        assert mr["data"]["stages"][0]["model"] == "opencode/stage-model", mr["data"]["stages"]
+        stop_r = dash_data.tool_action(uiws, "pipeline.stop",
+                                       {"pipeline_run_id": mr["data"]["id"]})
+        assert stop_r["ok"] and stop_r["data"]["requested"] is True, stop_r
+        r = dash_data.tool_action(uiws, "pipeline.define",
+                                  {"definition": _stages.default_pipeline()})
+        assert r["ok"] and r["data"]["validation"]["pipeline_id"] == "default-web", r
 
         # dashboard knowledge tools + configured gateway
         old_cmd_env = os.environ.get("VOUCH_VULNMCP_CMD")
@@ -757,13 +853,20 @@ def test_pipeline(base: Path) -> None:
     for marker in ("tab-pipeline", "btn-pipeline-init", "btn-pipeline-run", "pipeline-runs",
                    "pipeline-pending", "pipeline-artifacts-pane", "pipeline-release-list",
                    "knowledge-cards-pane", "btn-knowledge-seed", "btn-knowledge-query",
-                   "knowledge-result", "badge-pipeline"):
+                   "knowledge-result", "badge-pipeline",
+                   "pipeline-init-template", "pipeline-template-select",
+                   "btn-pipeline-template-apply"):
         assert marker in html_text, f"index.html missing pipeline marker {marker}"
     for marker in ("refreshPipeline", "renderPipeline", "pipelineInit", "pipelineDecide",
                    "pipelineResume", "openPipelineRunModal", "openPipelineDefineModal",
                    "showPipelineArtifact", "showPipelineRelease", "knowledgeSeed",
                    "knowledgeCardAdd", "knowledgeCardStatus", "knowledgeQuery",
-                   "/api/pipeline", "pipeline-decide"):
+                   "/api/pipeline", "pipeline-decide",
+                   "pipelineApplyTemplate", "pipelineStop", "pipelineModelOptions",
+                   "openPipelineResumeModal", "modal-pipeline-model",
+                   "data-run-model-stage", "data-pipeline-stop",
+                   "data-resume-model-stage",
+                   "pipeline.install_template", "pipeline.stop"):
         assert marker in js_text, f"app.js missing pipeline marker {marker}"
     for marker in (".pipeline-grid", ".pipeline-run-stages", ".pipeline-pending-item",
                    ".knowledge-card-item", ".kv-grid"):

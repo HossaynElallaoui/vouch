@@ -399,6 +399,7 @@
             <label class="field"><span>Budget calls</span><input id="pipeline-init-calls" type="number" min="0" value="100"></label>
             <label class="field"><span>Wall seconds</span><input id="pipeline-init-wall" type="number" min="0" value="3600"></label>
             <label class="field"><span>Concurrency</span><input id="pipeline-init-concurrency" type="number" min="1" value="2"></label>
+            <label class="field"><span>Pipeline template</span><select id="pipeline-init-template"><option value="">default (installed)</option></select></label>
           </div>
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" id="btn-pipeline-init" type="button">Initialize pipeline</button>
@@ -410,6 +411,10 @@
           <button class="btn btn-ghost btn-sm" id="btn-pipeline-refresh" type="button">⟳ Refresh</button>
           <button class="btn btn-ghost btn-sm" id="btn-pipeline-validate" type="button">Validate</button>
           <button class="btn btn-ghost btn-sm" id="btn-pipeline-define" type="button">Edit definition JSON</button>
+        </div>
+        <div class="btn-row pipeline-actions">
+          <select id="pipeline-template-select" class="pipeline-filter" title="Pipeline template"></select>
+          <button class="btn btn-ghost btn-sm" id="btn-pipeline-template-apply" type="button" title="Install the selected template as this workspace's pipeline.json">Apply template</button>
         </div>
         <pre id="pipeline-result" class="tool-result" hidden></pre>
       </div>

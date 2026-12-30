@@ -578,6 +578,7 @@ def pipeline_payload(ws: Path) -> dict:
         "validation": validation,
         "registry_error": reg_error,
         "stage_modules": modules,
+        "templates": pipeline.list_templates(ws),
         "runs": [],
         "releases": [],
         "artifacts": [],
@@ -695,6 +696,13 @@ def _pipeline_tool(ws: Path, tool: str, args: dict):
     if tool == "pipeline.define":
         defn = _parse_obj_arg(args.get("definition"), "definition")
         return pipeline.save_pipeline_def(ws, defn)
+    if tool == "pipeline.templates":
+        return {"ok": True, "templates": pipeline.list_templates(ws)}
+    if tool == "pipeline.install_template":
+        ident = str(args.get("template") or args.get("id") or "").strip()
+        if not ident:
+            raise ApiError("template is required")
+        return pipeline.install_template(ws, ident)
     if tool == "pipeline.run":
         cfg = args.get("config")
         if isinstance(cfg, str) and cfg.strip():
@@ -713,15 +721,26 @@ def _pipeline_tool(ws: Path, tool: str, args: dict):
                 overrides[key] = int(val)
         max_units = args.get("max_units")
         max_units = int(max_units) if max_units not in (None, "") else None
+        stage_models = args.get("stage_models")
+        if isinstance(stage_models, str) and stage_models.strip():
+            stage_models = _parse_obj_arg(stage_models, "stage_models")
+        elif not isinstance(stage_models, dict):
+            stage_models = None
         return pipeline.run_pipeline(
             ws, pipeline_id=(args.get("pipeline") or None),
             only_stage=(args.get("stage") or None), input_release_ids=inputs,
             config_override=cfg if isinstance(cfg, dict) else None,
-            max_units=max_units, budget_overrides=overrides or None)
+            max_units=max_units, budget_overrides=overrides or None,
+            model=(args.get("model") or None), stage_models=stage_models)
     if tool == "pipeline.resume":
         prid = str(args.get("pipeline_run_id") or "").strip()
         if not prid:
             raise ApiError("pipeline_run_id is required")
+        cfg = args.get("config")
+        if isinstance(cfg, str) and cfg.strip():
+            cfg = _parse_obj_arg(cfg, "config")
+        elif not isinstance(cfg, dict):
+            cfg = None
         overrides = {}
         for key in ("tokens", "calls", "wall_seconds"):
             val = args.get(f"budget_{key}")
@@ -729,8 +748,20 @@ def _pipeline_tool(ws: Path, tool: str, args: dict):
                 overrides[key] = int(val)
         max_units = args.get("max_units")
         max_units = int(max_units) if max_units not in (None, "") else None
-        return pipeline.run_pipeline(ws, resume_pipeline_id=prid, max_units=max_units,
-                                     budget_overrides=overrides or None)
+        stage_models = args.get("stage_models")
+        if isinstance(stage_models, str) and stage_models.strip():
+            stage_models = _parse_obj_arg(stage_models, "stage_models")
+        elif not isinstance(stage_models, dict):
+            stage_models = None
+        return pipeline.run_pipeline(
+            ws, resume_pipeline_id=prid, max_units=max_units,
+            config_override=cfg, budget_overrides=overrides or None,
+            model=(args.get("model") or None), stage_models=stage_models)
+    if tool == "pipeline.stop":
+        prid = str(args.get("pipeline_run_id") or "").strip()
+        if not prid:
+            raise ApiError("pipeline_run_id is required")
+        return pipeline.request_stop(ws, prid)
     if tool == "pipeline.decide":
         run_id = str(args.get("run_id") or "").strip()
         artifact_id = str(args.get("artifact_id") or "").strip()
